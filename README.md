@@ -1,224 +1,238 @@
 # CanonDox
 
-Descarga las fotos de tu cámara Canon por USB y contrólala desde Linux. Está escrito en Rust sobre
-[libgphoto2](http://www.gphoto.org/) y trae dos programas que comparten el mismo núcleo:
+**English** · [Español](README.es.md)
 
-- **`canondox-gui`**: aplicación de escritorio (GTK 4 y libadwaita).
-- **`canondox`**: línea de comandos, apta para scripts.
+Download photos from your Canon camera over USB and control it from Linux: gallery, tethered shooting,
+live view, camera settings and timelapse. A free, open-source alternative to EOS Utility for Linux,
+written in Rust on top of [libgphoto2](http://www.gphoto.org/).
 
-Está pensado para la **Canon EOS R10**. Otras EOS compatibles con libgphoto2 deberían funcionar.
+It ships two programs that share the same core:
 
-> **Estado:** la versión 0.1.0 se ha probado con una cámara simulada y con cámaras virtuales de
-> libgphoto2, **todavía no con una R10 física**. Lee [Límites conocidos](#límites-conocidos) antes
-> de confiarle fotos irrepetibles.
+- **`canondox-gui`**: a desktop app (GTK 4 and libadwaita).
+- **`canondox`**: a command line tool that works well in scripts.
 
-![Galería con filtros por día, carpeta y tipo](docs/galeria.png)
+It is built for the **Canon EOS R10**. Other EOS cameras supported by libgphoto2 should work.
 
-## Qué hace
+> **Status:** version 0.1.0 has been tested with a simulated camera and with libgphoto2's virtual
+> cameras, **not yet with a physical R10**. Read [Known limits](#known-limits) before trusting it with
+> photos you cannot retake.
+>
+> **Language:** the app, its commands and its messages are currently **in Spanish only**.
 
-**Descargar**
+![Gallery with filters by day, folder and type](docs/galeria.png)
 
-- Galería con miniaturas, filtros por día, carpeta y tipo, y parejas RAW+JPEG agrupadas.
-- Rutas con plantillas y vista previa, y perfiles para guardar cada configuración.
-- Relee cada copia y compara su contenido; puede hacer una segunda copia de respaldo.
-- Recuerda lo ya descargado, y permite cancelar y reintentar.
-- Al borrar de la cámara, conserva las fotos cuya descarga pendiente falle o se cancele.
-- Opcional: borrar de la cámara solo lo verificado, y ejecutar un programa por cada foto.
+## Features
 
-**Controlar la cámara**
+**Download**
 
-- Vista en vivo con cuadrícula, histograma, cebra, resaltado de enfoque y zoom.
-- Disparo, autofoco, enfoque motorizado y grabación de video en la tarjeta.
-- Descarga automática de cada foto mientras disparas (*tethering*).
-- Secuencias: timelapse, bracketing, apilado de enfoque y bulb.
-- Todos los ajustes que la cámara expone, con buscador y preajustes, además de autoría y reloj.
-- Subir archivos, borrar y crear carpetas en la tarjeta.
+- Gallery with thumbnails, filters by day, folder and type, and RAW+JPEG pairs grouped together.
+- Path templates with live preview, and profiles to save each setup.
+- Reads every copy back and compares its contents; can write a second backup copy.
+- Remembers what you already downloaded, and lets you cancel and retry.
+- When you delete from the camera, keeps any photo whose pending download fails or is cancelled.
+- Optional: delete only verified photos from the camera, and run a program for each photo.
 
-| Descargas y plantillas | Vista en vivo |
+**Control the camera**
+
+- Live view with grid, histogram, zebra, focus peaking and zoom.
+- Shutter, autofocus, motorized focus, and video recording to the card.
+- Tethering: downloads each photo as you shoot.
+- Sequences: timelapse, bracketing, focus stacking and bulb.
+- Every setting the camera exposes, with search and presets, plus copyright fields and clock.
+- Upload files, delete them and create folders on the card.
+
+| Downloads and templates | Live view |
 |---|---|
-| ![Descargas](docs/descargas.png) | ![Control](docs/control.png) |
-| **Secuencias** | **Visor con datos EXIF** |
-| ![Secuencias](docs/secuencias.png) | ![Visor](docs/visor.png) |
+| ![Downloads](docs/descargas.png) | ![Control](docs/control.png) |
+| **Sequences** | **Viewer with EXIF data** |
+| ![Sequences](docs/secuencias.png) | ![Viewer](docs/visor.png) |
 
-Las capturas son del modo de demostración. Puedes probarlo sin cámara:
+The screenshots come from demo mode, which you can try without a camera:
 
 ```sh
 canondox-gui --demo
-canondox --demo listar
+canondox --demo listar      # list files
 ```
 
-## Preparar la EOS R10
+## Set up the camera (EOS R10)
 
-La cámara tiene que estar en el modo USB para ordenadores:
+The camera must be in its USB mode for computers:
 
-1. Desconecta el cable USB.
-2. En la cámara, pulsa **MENU** y ve a la pestaña de **Configuración**.
-3. Abre **Elegir app de conexión USB**.
-4. Elige **Importar fotos/Control remoto**, no «App(s) de Canon para iPhone».
-5. Conecta la cámara con un cable USB-C **de datos** y enciéndela.
+1. Unplug the USB cable.
+2. On the camera, press **MENU** and go to the **Set-up** tab.
+3. Open **Choose USB connection app**.
+4. Pick **Photo Import/Remote Control**, not "Canon app(s) for iPhone".
+5. Connect the camera with a USB-C **data** cable and turn it on.
 
-Los nombres son los del
-[manual de Canon](https://cam.start.canon/es/C006/manual/html/UG-09_Set-up_0260.html). Comprueba la
-conexión con:
+Menu names may vary slightly with firmware. Check the connection:
 
 ```sh
-canondox detectar
+canondox detectar           # detect
 canondox info
 ```
 
-Si algo falla:
+If something fails:
 
-- **«Otro programa usa la cámara».** Suele ser el explorador de archivos, que la monta al
-  enchufarla. En la interfaz, pulsa *Liberar la cámara y reintentar*. En la terminal, expúlsala desde
-  el explorador o usa `gio mount -s gphoto2`.
-- **No aparece.** Pulsa el disparador a medias por si se apagó sola, y prueba otro cable: muchos solo
-  cargan.
-- **Bulb o video no funcionan.** Pon el dial de la cámara en el modo correspondiente. Bulb necesita
-  el dial en B, o en M si la cámara permite elegirlo desde el PC; en otro caso no se inicia.
-- **CanonDox tarda en cerrarse.** Está esperando a que termine una exposición: si se corta la
-  conexión a medias, la cámara puede quedar bloqueada. En la terminal, un segundo Ctrl+C no espera.
+- **Another program is using the camera.** Usually the file manager, which mounts it when you plug it
+  in. In the app, press *Liberar la cámara y reintentar*. In a terminal, run `gio mount -s gphoto2`.
+- **"Unknown model" in gphoto2, or the camera shows up in iPhone mode.** The camera is set to "Canon
+  app(s) for iPhone". Follow the steps above.
+- **It does not appear.** Half-press the shutter in case it went to sleep, and try another cable: many
+  only charge.
+- **Bulb or video do not work.** Turn the mode dial to the matching mode. Bulb needs B, or M if the
+  camera lets the PC select it; otherwise it will not start.
+- **CanonDox takes a while to close.** It is waiting for an exposure to finish, because dropping the
+  connection midway can lock up the camera. In a terminal, a second Ctrl+C does not wait.
 
-Al conectar, CanonDox elige la tarjeta como destino de las fotos. libgphoto2 las dejaría en la
-memoria del PC, incluidas las que haces con el botón de la cámara.
+When it connects, CanonDox selects the memory card as the destination for new photos. Otherwise
+libgphoto2 would leave them in the PC's memory, including those taken with the camera's own shutter
+button.
 
-## Instalar
+## Install
 
-Necesitas Rust 1.92 o posterior, libgphoto2, GTK 4.16, libadwaita 1.8 y libclang.
+You need Rust 1.92 or later, libgphoto2, GTK 4.16, libadwaita 1.8 and libclang.
 
 **Arch, CachyOS, Manjaro**
 
 ```sh
-sudo pacman -S --needed base-devel rust clang libgphoto2 gtk4 libadwaita
+sudo pacman -S --needed base-devel git rust clang libgphoto2 gtk4 libadwaita
 ```
 
-**Fedora 43 o posterior**
+**Fedora 43 or later**
 
 ```sh
-sudo dnf install gcc clang-devel pkgconf-pkg-config libgphoto2-devel gtk4-devel libadwaita-devel
+sudo dnf install git gcc clang-devel pkgconf-pkg-config libgphoto2-devel gtk4-devel libadwaita-devel
 ```
 
-**Ubuntu 26.04 o posterior**
+**Ubuntu 26.04 or later**
 
 ```sh
-sudo apt install build-essential libclang-dev pkg-config libgphoto2-dev libgtk-4-dev libadwaita-1-dev
+sudo apt install git build-essential libclang-dev pkg-config libgphoto2-dev libgtk-4-dev libadwaita-1-dev
 ```
 
-Si el Rust de tu distribución es más antiguo, usa [rustup](https://rustup.rs). Solo la lista de Arch
-se ha comprobado en un equipo real.
+If your distribution's Rust is older, use [rustup](https://rustup.rs). Only the Arch list has been
+checked on a real machine.
 
-Después, desde la carpeta del proyecto:
+Then:
 
 ```sh
-./instalar.sh                  # compila e instala en ~/.local, sin sudo
-./instalar.sh --desinstalar    # lo quita; conserva ajustes y fotos
-PREFIX=/otra/ruta ./instalar.sh
+git clone https://github.com/Danielxpj/CanonDox.git
+cd CanonDox
+./instalar.sh                  # build and install into ~/.local, no sudo
+./instalar.sh --desinstalar    # uninstall; keeps your settings and photos
 ```
 
-El script instala los dos programas, la entrada del menú, el icono y el autocompletado de bash, zsh y
-fish.
+Set `PREFIX=/other/path` to install elsewhere. The script installs both programs, the menu entry, the
+icon and shell completions for bash, zsh and fish.
 
-En sistemas más antiguos puedes compilar solo la línea de comandos, que no usa GTK:
+On older systems you can build just the command line tool, which does not use GTK:
 
 ```sh
 cargo build --release -p canondox-cli
 ```
 
-## Línea de comandos
+## Command line
+
+Commands and options are in Spanish; the comments explain each one.
 
 ```sh
-# Ver qué hay
+# List RAW files since yesterday; list new files as JSON
 canondox listar --desde ayer --tipo raw
 canondox --json listar --nuevas
 
-# Descargar lo que falte, o ver antes qué haría
+# Dry run, then download with a second backup copy
 canondox descargar --simular
-canondox descargar --destino ~/Imágenes/Viaje --respaldo /mnt/disco/Viaje
-canondox descargar 'IMG_12*.CR3' --plantilla '{session}/{kind}/{name}.{ext}' --sesion Boda
+canondox descargar --destino ~/Pictures/Trip --respaldo /mnt/disk/Trip
 
-# Descargar cada foto según la tomas
-canondox tether --destino ~/Sesión
+# Download some files using a path template and a session name
+canondox descargar 'IMG_12*.CR3' --plantilla '{session}/{kind}/{name}.{ext}' --sesion Wedding
 
-# Controlar la cámara
+# Tethering: download each photo as you take it
+canondox tether --destino ~/Session
+
+# Take 3 photos with autofocus and download them
 canondox capturar -n 3 --enfocar --descargar
+
+# List settings, change ISO
 canondox ajustes listar
 canondox ajustes poner iso 800
-canondox vista -o encuadre.jpg
+
+# Live view: save one frame, or stream it
+canondox vista -o frame.jpg
 canondox vista --continuo | ffplay -f mjpeg -
+
+# Record video to the card for 30 seconds
 canondox video iniciar --duracion 30s
 
-# Secuencias
+# Timelapse, bracketing, focus stacking, bulb
 canondox secuencia timelapse --intervalo 5s -n 200 --descargar
 canondox secuencia bracketing -n 5 --salto 3
 canondox secuencia apilado -n 20 --paso lejos1
 canondox secuencia bulb --exposicion 90s
 
-# Tarjeta y reloj
-canondox subir foto.jpg --carpeta /store_00020001/DCIM/100CANON
+# Preview which downloaded files would be deleted; sync the camera clock
 canondox borrar --descargadas --simular
 canondox reloj sincronizar
-
-# Guardar las opciones en un perfil
-canondox perfiles guardar boda --destino ~/Bodas --plantilla '{session}/{name}.{ext}'
-canondox descargar --perfil boda --sesion 'Ana y Luis'
 ```
 
-`canondox --ayuda` muestra todos los comandos y los códigos de salida.
+`canondox --help` shows every command and the exit codes.
 
-## Plantillas de ruta
+## Path templates
 
-La plantilla decide las carpetas y el nombre de cada archivo dentro del destino. Las barras crean
-carpetas.
+The template sets the folders and file name inside the destination. Slashes create folders.
 
-| Campo | Significado | Ejemplo |
+| Field | Meaning | Example |
 |---|---|---|
-| `{year}` `{month}` `{day}` | Fecha de la foto por partes | `2026` `06` `20` |
-| `{hour}` `{minute}` `{second}` | Hora por partes | `18` `46` `01` |
-| `{date}` | Fecha completa | `2026-06-20` |
-| `{time}` | Hora completa | `184601` |
-| `{name}` `{ext}` | Nombre original y extensión | `IMG_0037` `CR3` |
-| `{kind}` | Tipo de archivo | `raw` |
-| `{model}` | Modelo de cámara | `Canon EOS R10` |
-| `{folder}` | Carpeta en la cámara | `101CANON` |
-| `{session}` | Nombre de sesión que indiques | `Boda` |
-| `{counter}` | Contador; `{counter:4}` rellena con ceros | `0001` |
+| `{year}` `{month}` `{day}` | Date parts | `2026` `06` `20` |
+| `{hour}` `{minute}` `{second}` | Time parts | `18` `46` `01` |
+| `{date}` | Full date | `2026-06-20` |
+| `{time}` | Full time | `184601` |
+| `{name}` `{ext}` | Original name and extension | `IMG_0037` `CR3` |
+| `{kind}` | File type | `raw` |
+| `{model}` | Camera model | `Canon EOS R10` |
+| `{folder}` | Folder on the camera | `101CANON` |
+| `{session}` | Session name you provide | `Wedding` |
+| `{counter}` | Counter; `{counter:4}` pads with zeros | `0001` |
 
-La plantilla predeterminada es `{year}/{date}/{name}.{ext}`. Prueba la tuya sin cámara con
+The default is `{year}/{date}/{name}.{ext}`. Try yours without a camera:
 `canondox plantilla '{session}/{date}_{counter:4}.{ext}'`.
 
-## Dónde guarda las cosas
+## Where it stores things
 
-- `~/.config/canondox/`: perfiles, preferencias y preajustes de cámara. La interfaz con `--demo`
-  guarda sus perfiles y preferencias aparte, en `demo/`.
-- `~/.local/share/canondox/history.db`: historial de descargas.
-- `~/.cache/canondox/`: miniaturas; puedes borrarlas cuando quieras.
+- `~/.config/canondox/`: profiles, preferences and camera presets.
+- `~/.local/share/canondox/history.db`: download history.
+- `~/.cache/canondox/`: thumbnails; safe to delete at any time.
 
-## Límites conocidos
+## Known limits
 
-- **No se ha probado con una cámara Canon física.** Enfoque motorizado, bulb, video, reloj, velocidad
-  de la vista en vivo y nombres de algunos ajustes se basan en el código de libgphoto2. Haz una
-  primera descarga sin borrar nada de la tarjeta.
-- La verificación compara el archivo en disco con lo recibido por USB. No detecta un error de
-  transmisión que conserve el tamaño.
-- La cámara hace una cosa a la vez: durante la transferencia de un archivo grande, la vista en vivo
-  y los ajustes esperan.
-- En archivos de más de 4 GiB la cámara puede no informar el tamaño real. Se descargan, pero no se
-  borran de la tarjeta.
-- La interfaz no reproduce video ni abre HEIF: muestra solo la miniatura. De un RAW muestra el JPEG
-  que lleva dentro.
-- En una pareja RAW+JPEG, `{counter}` asigna un número distinto a cada archivo.
-- Con intervalos muy cortos, las descargas de un timelapse esperan a que termine.
-- El apilado de enfoque dispara sin autofoco para no deshacer cada paso. Si la cámara no lo permite
-  por USB, avisa: cada foto puede volver a enfocar.
-- El apilado de enfoque no devuelve el objetivo a su posición inicial.
-- Funciona solo en Linux.
+- **Not tested with a physical Canon camera.** Motorized focus, bulb, video, clock, live view speed and
+  some setting names are based on libgphoto2's source code. Do a first download without deleting
+  anything from the card.
+- Verification compares the file on disk with what arrived over USB. It cannot detect a transfer error
+  that keeps the same size.
+- The camera does one thing at a time: while a large file is transferring, live view and settings wait.
+- For files over 4 GiB the camera may not report the real size. They are downloaded, but never deleted
+  from the card.
+- The app does not play video or open HEIF files: it only shows their thumbnail. For a RAW file it
+  shows the embedded JPEG.
+- In a RAW+JPEG pair, `{counter}` gives each file a different number.
+- With very short intervals, timelapse downloads wait until the sequence ends.
+- Focus stacking shoots without autofocus so it does not undo each step. If the camera does not allow
+  that over USB, CanonDox warns you that each photo may refocus.
+- Focus stacking does not return the lens to its starting position.
+- Linux only.
 
-## Desarrollo
+## Contributing
+
+[Issues](https://github.com/Danielxpj/CanonDox/issues) and pull requests are welcome, in English or
+Spanish. Reports from real cameras help most: include the model and the output of `canondox info`,
+**after removing the serial number**.
 
 ```
-crates/canondox-core   cámara, sesión, descargas, historial y cámara simulada
-crates/canondox-cli    línea de comandos
-crates/canondox-gui    interfaz gráfica
-data/                  icono, entrada del menú y metadatos
+crates/canondox-core   camera, session, downloads, history and simulated camera
+crates/canondox-cli    command line tool
+crates/canondox-gui    desktop app
+data/                  icon, menu entry and metadata
 ```
 
 ```sh
@@ -227,17 +241,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p canondox-gui -- --demo
 ```
 
-Las pruebas no necesitan cámara. Con `CANONDOX_VUSB_DIR` apuntando a una libgphoto2 compilada con
-`--enable-vusb`, prueban además una cámara PTP virtual.
+The tests do not need a camera. If `CANONDOX_VUSB_DIR` points to a libgphoto2 built with
+`--enable-vusb`, they also exercise a virtual PTP camera.
 
-La prueba de la ventana completa necesita un servidor gráfico y no se ejecuta por defecto:
+## License
 
-```sh
-gtk4-broadwayd :9 &
-GDK_BACKEND=broadway BROADWAY_DISPLAY=:9 cargo test -p canondox-gui -- --ignored la_ventana
-```
-
-## Licencia
-
-[GPL-3.0 o posterior](LICENSE). CanonDox es un proyecto independiente, sin relación con Canon Inc.
-Canon y EOS son marcas de Canon Inc.
+[GPL-3.0 or later](LICENSE). CanonDox is an independent project, not affiliated with Canon Inc.
+Canon and EOS are trademarks of Canon Inc.
