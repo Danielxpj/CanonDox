@@ -23,6 +23,10 @@ use std::{
 
 /// (nombre, plantilla)
 const PRESETS: &[(&str, &str)] = &[
+    (
+        "Una carpeta por día, como EOS Utility",
+        "{year}_{month}_{day}/{name}.{ext}",
+    ),
     ("Año y fecha", "{year}/{date}/{name}.{ext}"),
     ("Año, mes y día", "{year}/{month}/{day}/{name}.{ext}"),
     ("Una carpeta por sesión", "{session}/{name}.{ext}"),

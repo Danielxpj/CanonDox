@@ -60,7 +60,7 @@ impl Default for DownloadOptions {
         });
         Self {
             destination: pictures.join("CanonDox"),
-            template: "{year}/{date}/{name}.{ext}".into(),
+            template: "{year}_{month}_{day}/{name}.{ext}".into(),
             session: String::new(),
             conflict: Conflict::Rename,
             skip_downloaded: true,

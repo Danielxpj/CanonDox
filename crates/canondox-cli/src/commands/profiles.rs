@@ -202,6 +202,7 @@ pub fn template_help(out: &mut Output, template: Option<String>) -> Outcome {
     out.text(&format!(
         "{table}
 Las barras crean carpetas dentro del destino. Ejemplos:
+  {{year}}_{{month}}_{{day}}/{{name}}.{{ext}}
   {{year}}/{{date}}/{{name}}.{{ext}}
   {{session}}/{{kind}}/{{date}}_{{time}}_{{counter:4}}.{{ext}}
 

@@ -188,7 +188,8 @@ carpetas.
 | `{session}` | Nombre de sesión que indiques | `Boda` |
 | `{counter}` | Contador; `{counter:4}` rellena con ceros | `0001` |
 
-La plantilla predeterminada es `{year}/{date}/{name}.{ext}`. Prueba la tuya sin cámara con
+La plantilla predeterminada es `{year}_{month}_{day}/{name}.{ext}`: crea una carpeta por día (`2026_06_20`)
+según la fecha de cada foto, como EOS Utility. Prueba la tuya sin cámara con
 `canondox plantilla '{session}/{date}_{counter:4}.{ext}'`.
 
 ## Dónde guarda las cosas

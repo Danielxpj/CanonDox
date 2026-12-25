@@ -61,6 +61,13 @@ fn todos_los_tokens() {
 }
 
 #[test]
+fn la_predeterminada_agrupa_por_dia() {
+    let template = canondox_core::download::DownloadOptions::default().template;
+    assert_eq!(show(&template), "2026_03_14/IMG_0001.JPG");
+    assert_eq!(undated(&template), "sin-fecha/IMG_0001.JPG");
+}
+
+#[test]
 fn rechaza_con_una_explicacion() {
     for (template, hint) in [
         ("", "vacía"),

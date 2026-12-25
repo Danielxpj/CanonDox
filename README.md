@@ -194,7 +194,8 @@ The template sets the folders and file name inside the destination. Slashes crea
 | `{session}` | Session name you provide | `Wedding` |
 | `{counter}` | Counter; `{counter:4}` pads with zeros | `0001` |
 
-The default is `{year}/{date}/{name}.{ext}`. Try yours without a camera:
+The default is `{year}_{month}_{day}/{name}.{ext}`, which creates one folder per day (`2026_06_20`) from each
+photo's date, like EOS Utility. Try yours without a camera:
 `canondox plantilla '{session}/{date}_{counter:4}.{ext}'`.
 
 ## Where it stores things
