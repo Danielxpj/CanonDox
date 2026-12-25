@@ -6,6 +6,14 @@ use crate::{
 };
 use std::{path::PathBuf, time::Duration};
 
+mod eos;
+mod inbox;
+mod jobs;
+mod sequence;
+#[cfg(test)]
+mod tests;
+mod worker;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusStep {
     Near1,
@@ -122,6 +130,7 @@ pub enum Event {
         file: FileId,
         outcome: FileOutcome,
     },
+    /// Exactamente uno por cada `Command::Download`, también si se canceló antes de empezar.
     DownloadFinished(DownloadSummary),
     UploadProgress {
         done: usize,
@@ -136,10 +145,13 @@ pub enum Event {
     LiveViewState(bool),
     MovieState(bool),
     TetherState(bool),
+    /// Disparos hechos; en `Sequence::Bulb`, segundos de exposición.
     SequenceProgress {
         done: u32,
         total: Option<u32>,
     },
+    /// Exactamente uno por cada `Command::RunSequence`. `cancelled` = no llegó al final,
+    /// por orden del usuario o por un error (que llega antes como `Failed`).
     SequenceFinished {
         cancelled: bool,
     },
@@ -157,6 +169,10 @@ pub enum Event {
 }
 
 /// Asa clonable; soltar la última cierra la sesión.
+///
+/// Lo que mantiene viva la sesión es `commands`. Una tarea que solo escuche debe quedarse con
+/// un clon de `events` y no del `Session` entero: así, al soltar la interfaz su asa, el hilo
+/// termina, emite `Closed` y el canal de eventos se cierra solo.
 #[derive(Debug, Clone)]
 pub struct Session {
     pub commands: async_channel::Sender<Command>,
@@ -169,9 +185,27 @@ impl Session {
     where
         F: FnOnce() -> Result<Box<dyn CameraBackend>> + Send + 'static,
     {
-        let _ = open;
-        todo!()
+        Self::spawn_with(open, jobs::downloader_factory())
     }
+
+    fn spawn_with<F>(open: F, factory: jobs::FetcherFactory) -> Self
+    where
+        F: FnOnce() -> Result<Box<dyn CameraBackend>> + Send + 'static,
+    {
+        let (commands, command_rx) = async_channel::unbounded();
+        let (event_tx, events) = async_channel::unbounded();
+        let fallback = event_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("canondox-sesion".into())
+            .spawn(move || worker::run(open, factory, command_rx, event_tx));
+        if let Err(error) = spawned {
+            let _ = fallback.try_send(Event::Closed {
+                reason: Some(format!("no se pudo iniciar la sesión: {error}")),
+            });
+        }
+        Self { commands, events }
+    }
+
     pub fn send(&self, command: Command) {
         let _ = self.commands.try_send(command);
     }
