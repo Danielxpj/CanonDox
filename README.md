@@ -13,9 +13,9 @@ It ships two programs that share the same core:
 
 It is built for the **Canon EOS R10**. Other EOS cameras supported by libgphoto2 should work.
 
-> **Status:** version 0.1.0 has been tested with a simulated camera and with libgphoto2's virtual
-> cameras, **not yet with a physical R10**. Read [Known limits](#known-limits) before trusting it with
-> photos you cannot retake.
+> **Status:** photo downloads in version 0.1.0 have been tested with a **physical EOS R10**. The other
+> features have only been confirmed with a simulated camera and libgphoto2's virtual cameras. Read
+> [Known limits](#known-limits) before trusting it with photos you cannot retake.
 >
 > **Language:** the app, its commands and its messages are currently **in Spanish only**.
 
@@ -206,7 +206,7 @@ photo's date, like EOS Utility. Try yours without a camera:
 
 ## Known limits
 
-- **Not tested with a physical Canon camera.** Motorized focus, bulb, video, clock, live view speed and
+- **Only downloads are confirmed on a physical camera (EOS R10).** Motorized focus, bulb, video, clock, live view speed and
   some setting names are based on libgphoto2's source code. Do a first download without deleting
   anything from the card.
 - Verification compares the file on disk with what arrived over USB. It cannot detect a transfer error

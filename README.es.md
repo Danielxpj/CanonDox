@@ -12,9 +12,9 @@ Es una alternativa libre a EOS Utility para Linux.
 
 Está pensado para la **Canon EOS R10**. Otras EOS compatibles con libgphoto2 deberían funcionar.
 
-> **Estado:** la versión 0.1.0 se ha probado con una cámara simulada y con cámaras virtuales de
-> libgphoto2, **todavía no con una R10 física**. Lee [Límites conocidos](#límites-conocidos) antes
-> de confiarle fotos irrepetibles.
+> **Estado:** la descarga de fotos de la versión 0.1.0 se ha probado con una **EOS R10 física**. Las
+> demás funciones solo se han confirmado con una cámara simulada y con cámaras virtuales de
+> libgphoto2. Lee [Límites conocidos](#límites-conocidos) antes de confiarle fotos irrepetibles.
 
 ![Galería con filtros por día, carpeta y tipo](docs/galeria.png)
 
@@ -201,7 +201,7 @@ según la fecha de cada foto, como EOS Utility. Prueba la tuya sin cámara con
 
 ## Límites conocidos
 
-- **No se ha probado con una cámara Canon física.** Enfoque motorizado, bulb, video, reloj, velocidad
+- **Con una cámara física (EOS R10) solo está confirmada la descarga.** Enfoque motorizado, bulb, video, reloj, velocidad
   de la vista en vivo y nombres de algunos ajustes se basan en el código de libgphoto2. Haz una
   primera descarga sin borrar nada de la tarjeta.
 - La verificación compara el archivo en disco con lo recibido por USB. No detecta un error de
