@@ -1,0 +1,94 @@
+gridview.galeria { padding: 8px; background: none; }
+gridview.galeria > child {
+  padding: 5px;
+  border-radius: 12px;
+}
+gridview.galeria > child:selected {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 28%, transparent);
+}
+miniatura {
+  border-radius: 8px;
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+}
+.foto label { padding: 0 3px; }
+.foto checkbutton { opacity: 0; transition: opacity 120ms; }
+gridview.galeria > child:hover .foto checkbutton,
+gridview.galeria > child:selected .foto checkbutton,
+.foto checkbutton:checked { opacity: 1; }
+.foto checkbutton check {
+  background-color: rgb(0 0 0 / 45%);
+  color: white;
+  box-shadow: 0 0 0 1.5px white;
+}
+.foto checkbutton check:checked { background-color: var(--accent-bg-color); }
+.insignia {
+  background-color: rgb(0 0 0 / 62%);
+  color: white;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 0.72em;
+  font-weight: 700;
+}
+.insignia-video {
+  background-color: rgb(0 0 0 / 55%);
+  color: white;
+  border-radius: 99px;
+  padding: 10px;
+}
+.insignia-lista {
+  background-color: var(--success-bg-color);
+  color: var(--success-fg-color);
+  border-radius: 99px;
+  padding: 3px;
+}
+button.insignia-dia {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-radius: 99px;
+  padding: 1px 9px;
+  min-height: 20px;
+  font-size: 0.78em;
+  font-weight: 700;
+}
+.pildora-dia { border-radius: 99px; padding: 6px 16px; font-weight: 700; }
+stack:drop(active) { box-shadow: inset 0 0 0 3px var(--accent-bg-color); }
+
+.formulario { padding: 24px 18px; }
+button.ficha {
+  border-radius: 99px;
+  padding: 2px 11px;
+  min-height: 24px;
+  font-size: 0.86em;
+  font-weight: 500;
+}
+.rutas {
+  background-color: var(--card-bg-color);
+  box-shadow: 0 0 0 1px var(--card-shade-color);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.peligro { background-color: color-mix(in srgb, var(--warning-bg-color) 22%, transparent); }
+
+.panel-cola { border-left: 1px solid var(--border-color); }
+.resumen { padding: 20px 18px 14px; }
+listview.cola { background: none; }
+listview.cola > row { padding: 8px 18px; }
+
+.actividad { padding: 4px 12px; }
+.menu-camara { padding: 12px; min-width: 300px; }
+.menu-camara button { padding: 6px 8px; font-weight: 400; }
+levelbar.casi-llena block.filled { background-color: var(--warning-bg-color); }
+
+.visor { background-color: #161618; }
+.nota { border-radius: 14px; padding: 12px 18px; }
+.ficha-foto { padding: 18px 14px; }
+
+.paso {
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 99px;
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  font-weight: 700;
+}
+.foto overlay > image:not(.insignia-video):not(.insignia-lista) { opacity: 0.35; }

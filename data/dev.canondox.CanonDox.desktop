@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=CanonDox
+GenericName=Camera Manager
+GenericName[es]=Gestor de cámara
+Comment=Descarga fotos y controla tu cámara Canon por USB
+Exec=canondox-gui
+Icon=dev.canondox.CanonDox
+Terminal=false
+Categories=Graphics;Photography;GTK;GNOME;
+Keywords=foto;cámara;canon;eos;raw;descargar;importar;tethering;gphoto;
+StartupNotify=true
+StartupWMClass=dev.canondox.CanonDox
+Actions=demo;
+
+[Desktop Action demo]
+Name=Probar con una cámara simulada
+Exec=canondox-gui --demo
