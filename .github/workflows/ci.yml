@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  comprobar:
+    runs-on: ubuntu-latest
+    # La interfaz pide GTK 4.16 y libadwaita 1.8, más nuevos que los de los ejecutores de GitHub.
+    container: fedora:44
+    timeout-minutes: 45
+    steps:
+      - name: Dependencias del sistema
+        run: >
+          dnf install -y git curl gcc clang-devel pkgconf-pkg-config
+          libgphoto2-devel gtk4-devel libadwaita-devel desktop-file-utils
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Formato
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Pruebas
+        run: cargo test --locked --workspace
+      - name: Compilación optimizada
+        run: cargo build --locked --release
+      - name: Archivo de escritorio
+        run: desktop-file-validate data/dev.canondox.CanonDox.desktop
+      - name: Instalación y desinstalación
+        run: |
+          export PREFIX="$RUNNER_TEMP/prefijo"
+          ./instalar.sh --sin-compilar
+          "$PREFIX/bin/canondox" --demo info
+          ./instalar.sh --desinstalar
+          test -z "$(find "$PREFIX" -name '*canondox*' -type f)"
