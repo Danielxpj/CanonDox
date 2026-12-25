@@ -67,11 +67,35 @@ impl History {
         for row in rows {
             let (dest, bytes) = row?;
             let dest = PathBuf::from(OsStr::from_bytes(&dest));
+            // Las versiones anteriores anotaban también los originales traídos solo para verlos.
+            if is_temporary(&dest) {
+                continue;
+            }
             if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && to_sql(m.len()) == bytes) {
                 return Ok(Some(dest));
             }
         }
         Ok(None)
+    }
+
+    /// Lo último que se guardó en `dest` fue otra foto.
+    pub fn holds_other(&self, dest: &Path, camera: &str, file: &FileEntry) -> Result<bool> {
+        let mut query = self.db.prepare_cached(
+            "SELECT NOT (camera = ?2 AND folder = ?3 AND name = ?4 AND size = ?5 AND modified = ?6)
+             FROM downloads WHERE dest = ?1",
+        )?;
+        let mut rows = query.query(params![
+            dest.as_os_str().as_bytes(),
+            camera,
+            file.id.folder,
+            file.id.name,
+            to_sql(file.size),
+            modified(file)
+        ])?;
+        Ok(match rows.next()? {
+            Some(row) => row.get(0)?,
+            None => false,
+        })
     }
 
     pub fn record(&self, camera: &str, file: &FileEntry, dest: &Path, hash: &str) -> Result<()> {
@@ -100,6 +124,11 @@ impl History {
             ])?;
         Ok(())
     }
+}
+
+/// Está en la caché de CanonDox, que se borra sin avisar: no es una copia de la foto.
+fn is_temporary(path: &Path) -> bool {
+    directories::BaseDirs::new().is_some_and(|d| path.starts_with(d.cache_dir().join("canondox")))
 }
 
 fn to_sql(n: u64) -> i64 {

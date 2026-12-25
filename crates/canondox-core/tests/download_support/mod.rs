@@ -150,6 +150,7 @@ impl Lab {
             backup: None,
             delete_after: false,
             hook: None,
+            record: true,
         };
         Self {
             dir,

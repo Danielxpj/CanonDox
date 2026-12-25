@@ -221,3 +221,21 @@ fn tether_saves_both_files_of_a_remote_shot() {
         (saved == 2).then_some(())
     });
 }
+
+/// Originales que una versión anterior anotó desde la caché del visor.
+#[test]
+fn a_cached_original_does_not_count_as_downloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, camera) = start(MockCamera::builder().latency(0.0));
+    let files = pick(&camera, &["IMG_0003.JPG"]);
+    let cache = directories::BaseDirs::new().unwrap().cache_dir().to_owned();
+    let preview = DownloadOptions {
+        destination: cache.join("canondox/originales"),
+        ..options(dir.path())
+    };
+    let (summary, _) = download(&session, files.clone(), preview);
+    assert_eq!(summary.saved, 1);
+    let (summary, outcomes) = download(&session, files, options(dir.path()));
+    assert_eq!(summary.saved, 1, "{outcomes:?}");
+    assert!(dir.path().join("fotos/IMG_0003.JPG").exists());
+}

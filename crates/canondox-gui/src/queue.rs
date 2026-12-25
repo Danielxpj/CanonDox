@@ -371,6 +371,7 @@ impl Queue {
             backup: None,
             delete_after: false,
             hook: None,
+            record: false,
         };
         self.0.pending_preview.replace(Some((entry, options)));
         self.start_next();

@@ -148,6 +148,78 @@ fn dos_fotos_con_el_mismo_nombre_no_se_pierden() {
     }
 }
 
+/// Con descarga automática cada foto suele ser su propio lote, con un `Downloader` nuevo.
+#[test]
+fn dos_lotes_con_la_misma_ruta_no_se_pisan() {
+    for history in [true, false] {
+        let mut lab = Lab::new();
+        lab.options.template = "{date}_{time}.{ext}".into();
+        lab.options.conflict = Conflict::Overwrite;
+        lab.options.delete_after = true;
+        let a = lab.add("100CANON", "IMG_0001.JPG", "aaaa");
+        let b = lab.add("100CANON", "IMG_0002.JPG", "bbbb");
+        let make = |lab: &Lab| {
+            if history {
+                lab.with_history()
+            } else {
+                lab.downloader()
+            }
+        };
+        let mut first = make(&lab);
+        assert!(saved(lab.fetch(&mut first, &a)).1);
+        let mut second = make(&lab);
+        if !history {
+            second.claims = first.claims;
+        }
+        assert!(saved(lab.fetch(&mut second, &b)).1);
+        let root = lab.dir.path().join("fotos");
+        assert_eq!(read(&root.join("2026-03-14_150926.JPG")), "aaaa");
+        assert_eq!(read(&root.join("2026-03-14_150926-1.JPG")), "bbbb");
+    }
+}
+
+#[test]
+fn sobrescribir_actualiza_la_misma_foto_aunque_este_en_el_historial() {
+    let mut lab = Lab::new();
+    lab.options.conflict = Conflict::Overwrite;
+    lab.options.skip_downloaded = false;
+    let f = lab.add("100CANON", "IMG_0001.JPG", "foto");
+    saved(lab.fetch(&mut lab.with_history(), &f));
+    lab.existing(&lab.photo("IMG_0001.JPG"), "retocada");
+    saved(lab.fetch(&mut lab.with_history(), &f));
+    assert_eq!(read(&lab.photo("IMG_0001.JPG")), "foto");
+    assert!(!lab.photo("IMG_0001-1.JPG").exists());
+}
+
+#[test]
+fn solo_cuenta_como_copia_lo_comprobado() {
+    let mut lab = Lab::new();
+    lab.options.conflict = Conflict::Skip;
+    let a = lab.add("100CANON", "IMG_0001.JPG", "aaaa");
+    let b = lab.add("101CANON", "IMG_0001.JPG", "bbbb");
+    let mut d = lab.with_history();
+    saved(lab.fetch(&mut d, &a));
+    assert!(d.copy_confirmed());
+    // Otra sesión: el nombre está ocupado por otra foto del mismo tamaño.
+    let mut d = lab.with_history();
+    skipped(lab.fetch(&mut d, &b));
+    assert!(!d.copy_confirmed());
+    skipped(lab.fetch(&mut d, &a));
+    assert!(d.copy_confirmed());
+}
+
+#[test]
+fn lo_que_no_se_anota_no_cuenta_como_descargado() {
+    let mut lab = Lab::new();
+    let f = lab.add("100CANON", "IMG_0001.JPG", "foto");
+    lab.options.record = false;
+    saved(lab.fetch(&mut lab.with_history(), &f));
+    lab.options.record = true;
+    lab.options.destination = lab.dir.path().join("definitivo");
+    let (path, _) = saved(lab.fetch(&mut lab.with_history(), &f));
+    assert!(path.starts_with(lab.dir.path().join("definitivo")));
+}
+
 #[test]
 fn la_camara_reutiliza_un_nombre_en_el_mismo_lote() {
     let mut lab = Lab::new();

@@ -46,6 +46,10 @@ pub struct DownloadOptions {
     pub delete_after: bool,
     /// Programa que se ejecuta por archivo: recibe la ruta como último argumento (sin shell).
     pub hook: Option<Vec<String>>,
+    /// Anota la copia en el historial. Se desactiva para copias de usar y tirar, que no deben
+    /// contar como descargadas. No es una preferencia: no se guarda en los perfiles.
+    #[serde(skip)]
+    pub record: bool,
 }
 impl Default for DownloadOptions {
     fn default() -> Self {
@@ -64,6 +68,7 @@ impl Default for DownloadOptions {
             backup: None,
             delete_after: false,
             hook: None,
+            record: true,
         }
     }
 }
@@ -101,12 +106,34 @@ type Digest = blake3::Hash;
 /// capturas a memoria se llaman siempre capt0000.
 type Identity = (FileId, u64, Option<NaiveDateTime>);
 
+/// Ruta principal (en minúsculas, por FAT) y foto que la ocupa.
+#[derive(Debug, Clone, Default)]
+pub struct Claims(HashMap<String, Identity>);
+
+impl Claims {
+    fn taken_by_other(&self, path: &Path, file: &FileEntry) -> bool {
+        self.0
+            .get(&claim_key(path))
+            .is_some_and(|id| *id != identity(file))
+    }
+    /// La foto está en esa ruta.
+    fn set(&mut self, path: &Path, file: &FileEntry) {
+        self.0.insert(claim_key(path), identity(file));
+    }
+    /// La foto se omitió por lo que ya había en esa ruta, que puede ser de otra.
+    fn set_if_free(&mut self, path: &Path, file: &FileEntry) {
+        self.0
+            .entry(claim_key(path))
+            .or_insert_with(|| identity(file));
+    }
+}
+
 /// Descarga un archivo completo. El trabajo por lotes y los eventos los maneja la sesión,
 /// que llama aquí archivo por archivo para poder atender otros comandos entre medio.
 ///
-/// Conviene usar el mismo `Downloader` para todo el lote: recuerda qué foto ocupa cada ruta
-/// para que dos fotos distintas con el mismo nombre previsto no se pisen entre sí, sea cual sea
-/// la política de conflictos.
+/// Dos fotos distintas con el mismo nombre previsto no se pisan entre sí, sea cual sea la política
+/// de conflictos: `claims` recuerda qué foto ocupa cada ruta y conviene pasarlo de un lote al
+/// siguiente; de sesiones anteriores responde el historial.
 pub struct Downloader {
     /// `new` deja `destination` y `backup` absolutas y con `~` expandida.
     pub options: DownloadOptions,
@@ -117,8 +144,8 @@ pub struct Downloader {
     pub counter: u64,
     hook_timeout: Duration,
     warnings: Vec<String>,
-    /// Ruta principal (en minúsculas, por FAT) y foto de este lote que la ocupa.
-    claimed: HashMap<String, Identity>,
+    pub claims: Claims,
+    copy_confirmed: bool,
     swept: HashSet<PathBuf>,
 }
 
@@ -151,7 +178,8 @@ impl Downloader {
             counter: 1,
             hook_timeout: HOOK_TIMEOUT,
             warnings: Vec::new(),
-            claimed: HashMap::new(),
+            claims: Claims::default(),
+            copy_confirmed: false,
             swept: HashSet::new(),
         })
     }
@@ -160,6 +188,12 @@ impl Downloader {
     /// el borrado en la cámara). Se vacían al leerlos; conviene hacerlo tras cada `fetch`.
     pub fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
+    }
+
+    /// Tras el último `fetch` consta que la foto tiene una copia en este equipo: se guardó ahora, ya
+    /// estaba idéntica o la confirma el historial. Una omitida por el nombre no cuenta.
+    pub fn copy_confirmed(&self) -> bool {
+        self.copy_confirmed
     }
 
     /// Tiempo máximo del programa externo por archivo (60 s por defecto).
@@ -179,6 +213,7 @@ impl Downloader {
         file: &FileEntry,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<(FileOutcome, bool)> {
+        self.copy_confirmed = false;
         match self.fetch_inner(backend, file, progress) {
             Ok(done) => Ok(done),
             Err(e) if stops_batch(&e) => Err(e),
@@ -223,17 +258,16 @@ impl Downloader {
         }
         let first = self.candidate(file, 0)?;
         if let Some(path) = self.already_downloaded(file, &first) {
-            self.claim(&path, file);
+            self.claims.set(&path, file);
+            self.copy_confirmed = true;
             return Ok(skipped(format!("ya se descargó en {}", path.display())));
         }
 
         let target = self.options.destination.join(&first);
-        let taken = self
-            .claimed
-            .get(&claim_key(&target))
-            .is_some_and(|id| *id != identity(file));
+        let taken = self.claims.taken_by_other(&target, file)
+            || self.options.conflict == Conflict::Overwrite && self.holds_other(&target, file);
         // Pisar u omitir solo tiene sentido si el nombre identifica a la foto. No es así con un
-        // contador ni cuando otra foto de este mismo lote ya ocupa la ruta.
+        // contador ni cuando otra foto ya descargada ocupa la ruta: podría ser su única copia.
         let policy = if taken || template::uses_counter(&self.options.template) {
             Conflict::Rename
         } else {
@@ -242,7 +276,7 @@ impl Downloader {
         if policy == Conflict::Skip
             && let Some(reason) = self.skip_without_download(file, &first)?
         {
-            self.claim(&target, file);
+            self.claims.set_if_free(&target, file);
             return Ok(skipped(reason));
         }
 
@@ -288,7 +322,7 @@ impl Downloader {
                     replace(&part.path, &target).map(|()| true)
                 }
                 Slot::Other => {
-                    self.claim(&target, file);
+                    self.claims.set_if_free(&target, file);
                     return Ok(skipped(format!(
                         "ya existe un archivo distinto en {}",
                         target.display()
@@ -306,7 +340,8 @@ impl Downloader {
             }
         };
         let target = destination.join(&relative);
-        self.claim(&target, file);
+        self.claims.set(&target, file);
+        self.copy_confirmed = true;
         if main_new {
             self.counter += index + 1;
         }
@@ -355,7 +390,8 @@ impl Downloader {
             }
         }
 
-        if let Some(history) = &self.history
+        if self.options.record
+            && let Some(history) = &self.history
             && let Err(e) = history.record(&self.camera, file, &target, hash.to_hex().as_str())
         {
             self.warn(format!(
@@ -601,8 +637,24 @@ impl Downloader {
         result.is_ok()
     }
 
-    fn claim(&mut self, path: &Path, file: &FileEntry) {
-        self.claimed.insert(claim_key(path), identity(file));
+    /// Según el historial, en esa ruta está la copia de otra foto.
+    fn holds_other(&mut self, target: &Path, file: &FileEntry) -> bool {
+        let Some(history) = &self.history else {
+            return false;
+        };
+        if target.symlink_metadata().is_err() {
+            return false;
+        }
+        history
+            .holds_other(target, &self.camera, file)
+            .unwrap_or_else(|e| {
+                self.warn(format!(
+                    "{}: no se pudo consultar el historial: {e}",
+                    file.id.name
+                ));
+                // Ante la duda no se pisa nada.
+                true
+            })
     }
 
     fn warn(&mut self, message: String) {
