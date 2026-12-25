@@ -121,3 +121,9 @@ fn respeta_enlaces_simbolicos() {
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert!(fs::read_to_string(&real).unwrap().contains("profiles"));
 }
+
+#[test]
+fn el_destino_predeterminado_es_absoluto() {
+    let destination = canondox_core::download::DownloadOptions::default().destination;
+    assert!(destination.is_absolute(), "{}", destination.display());
+}

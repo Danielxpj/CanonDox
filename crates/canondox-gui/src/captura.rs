@@ -7,12 +7,29 @@ use crate::{
     window::{Situation, Window},
 };
 use adw::prelude::*;
-use canondox_core::CameraDescriptor;
+use canondox_core::{CameraDescriptor, session::Command};
 use gtk::{gio, glib};
 use std::{path::PathBuf, time::Duration};
 
 pub fn requested() -> Option<PathBuf> {
     std::env::var_os("CANONDOX_CAPTURA").map(PathBuf::from)
+}
+
+/// Busca en el árbol la pila que contiene la página `child`.
+fn stack_with(root: &gtk::Widget, child: &str) -> Option<adw::ViewStack> {
+    if let Some(stack) = root.downcast_ref::<adw::ViewStack>()
+        && stack.child_by_name(child).is_some()
+    {
+        return Some(stack.clone());
+    }
+    let mut next = root.first_child();
+    while let Some(widget) = next {
+        if let Some(found) = stack_with(&widget, child) {
+            return Some(found);
+        }
+        next = widget.next_sibling();
+    }
+    None
 }
 
 async fn wait(ms: u64) {
@@ -103,6 +120,13 @@ impl Camera {
         self.shot("07-terminada").await;
         self.page("control");
         self.shot("08-control").await;
+        inner.bus.send(Act::Send(Command::LiveView(true)));
+        wait(1500).await;
+        self.shot("08-en-vivo").await;
+        if let Some(panels) = stack_with(inner.window.upcast_ref(), "sequences") {
+            panels.set_visible_child_name("sequences");
+            self.shot("08-secuencias").await;
+        }
         self.page("ajustes");
         self.shot("09-ajustes").await;
         self.page("galeria");

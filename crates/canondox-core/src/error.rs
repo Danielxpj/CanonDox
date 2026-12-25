@@ -4,7 +4,7 @@ pub enum Error {
     NoCamera,
     /// La cámara se anuncia como accesorio de iPhone (interfaz iAP) y no como PTP.
     #[error(
-        "la cámara está en modo «App para iPhone»: desconecta el cable, elige «Control remoto» en el menú de conexión USB y vuelve a conectarla"
+        "la cámara está en modo «App(s) de Canon para iPhone»: desconecta el cable, elige «Importar fotos/Control remoto» en «Elegir app de conexión USB» y vuelve a conectarla"
     )]
     IphoneMode,
     #[error("otro programa está usando la cámara")]

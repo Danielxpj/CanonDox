@@ -278,6 +278,9 @@ impl Inner {
         left.append(&live_button);
         left.append(&tether_button);
         let center = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        // En ventanas estrechas el centro se arrima a los lados.
+        center.set_margin_start(8);
+        center.set_margin_end(8);
         center.append(&focus_button);
         center.append(&shutter);
         center.append(&record);

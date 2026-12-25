@@ -49,9 +49,11 @@ pub struct DownloadOptions {
 }
 impl Default for DownloadOptions {
     fn default() -> Self {
-        let pictures = directories::UserDirs::new()
-            .and_then(|d| d.picture_dir().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."));
+        // Sin carpeta de imágenes configurada, una ruta relativa dependería de dónde se abrió.
+        let pictures = directories::UserDirs::new().map_or_else(std::env::temp_dir, |dirs| {
+            dirs.picture_dir()
+                .map_or_else(|| dirs.home_dir().join("Pictures"), PathBuf::from)
+        });
         Self {
             destination: pictures.join("CanonDox"),
             template: "{year}/{date}/{name}.{ext}".into(),

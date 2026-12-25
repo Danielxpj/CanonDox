@@ -632,7 +632,7 @@ impl Window {
                     ("Enciéndela", "Si se apagó por inactividad, pulsa el disparador a la mitad."),
                     (
                         "Elige el modo USB",
-                        "En el menú de la cámara, «Conexión USB» debe ser «Control remoto» o «Importar fotos».",
+                        "En la cámara, «Elegir app de conexión USB» debe estar en «Importar fotos/Control remoto».",
                     ),
                 ]));
                 button("Buscar de nuevo", false, Window::retry_connection);
@@ -650,9 +650,12 @@ impl Window {
                     ),
                     (
                         "Abre el menú de la cámara",
-                        "Pulsa MENU y busca «Conexión USB» en los ajustes de comunicación.",
+                        "Pulsa MENU y busca «Elegir app de conexión USB» en Configuración.",
                     ),
-                    ("Elige «Control remoto»", "En lugar de «App para iPhone»."),
+                    (
+                        "Elige «Importar fotos/Control remoto»",
+                        "En lugar de «App(s) de Canon para iPhone».",
+                    ),
                     ("Vuelve a enchufarla", "CanonDox la reconocerá sola."),
                 ]));
             }
