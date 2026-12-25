@@ -7,6 +7,9 @@ use crate::{ConfigKind, ConfigNode, ConfigValue, Error, FileId, Result};
 use std::time::{Duration, Instant};
 
 const AF_HOLD: Duration = Duration::from_millis(1500);
+const TARGET_ATTEMPTS: u32 = 10;
+const STOP_ATTEMPTS: u32 = 10;
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 impl FocusStep {
     fn choice(self) -> (&'static str, usize) {
@@ -23,6 +26,11 @@ impl FocusStep {
 
 /// Un ajuste concreto que pulsa o suelta el disparador.
 pub(super) type Action = (&'static str, ConfigValue);
+/// Pulsar el disparador y las formas de soltarlo.
+pub(super) type Release = (Action, Vec<Action>);
+
+const SHOT_MARGIN: Duration = Duration::from_secs(15);
+const REMOTE: &str = "eosremoterelease";
 
 impl Worker {
     /// Nodo de configuración, releyendo una vez si no estaba (depende del modo de la cámara).
@@ -78,9 +86,11 @@ impl Worker {
         }
     }
 
-    /// De fábrica libgphoto2 deja los disparos remotos en la RAM de la cámara, donde se pierden
-    /// si nadie los baja. Se cambia una vez, salvo que el usuario haya elegido otra cosa.
+    /// De fábrica libgphoto2 pone la cámara, con solo conectarla, a guardar en la memoria del PC:
+    /// también las fotos hechas con su propio botón, que se pierden si nadie las baja. Se cambia al
+    /// abrir la sesión, salvo que el usuario elija después otra cosa.
     pub(super) fn ensure_capture_target(&mut self) -> Step {
+        self.retry_target(false);
         if self.target_checked {
             return Ok(());
         }
@@ -101,7 +111,7 @@ impl Worker {
                         name: "capturetarget".into(),
                     });
                     self.out.notice(
-                        "Los disparos desde el PC se guardarán en la tarjeta de memoria de la cámara",
+                        "Las fotos se guardarán en la tarjeta de memoria de la cámara, también las que dispares desde el PC",
                     );
                 }
                 Ok(())
@@ -113,9 +123,14 @@ impl Worker {
                 Ok(())
             }
             Err(error) => {
-                self.out.notice(format!(
-                    "No se pudo elegir la tarjeta como destino de los disparos: {error}"
-                ));
+                self.target_retries += 1;
+                match self.target_retries {
+                    ..TARGET_ATTEMPTS => self.retry_target(true),
+                    TARGET_ATTEMPTS => self.out.notice(format!(
+                        "No se pudo elegir la tarjeta como destino de las fotos: {error}"
+                    )),
+                    _ => {}
+                }
                 Ok(())
             }
         }
@@ -136,8 +151,11 @@ impl Worker {
     pub(super) fn shoot(&mut self) -> Step<Result<Option<FileId>>> {
         self.ensure_capture_target()?;
         self.release_autofocus()?;
+        self.settle_capture()?;
+        self.unnamed_shot = false;
         match self.backend.capture_image() {
             Ok(id) => {
+                self.shot_taken();
                 self.out.emit(Event::Captured(id.clone()));
                 self.add_file(id.clone(), true, 0)?;
                 Ok(Ok(Some(id)))
@@ -147,11 +165,49 @@ impl Worker {
             Err(Error::Unsupported(_)) if self.info.capabilities.trigger_capture => {
                 match self.backend.trigger_capture() {
                     Err(Error::Disconnected) => self.lost(),
-                    other => Ok(other.map(|()| None)),
+                    Ok(()) => {
+                        self.expect_shot(self.shot_limit());
+                        Ok(Ok(None))
+                    }
+                    Err(error) => Ok(Err(error)),
                 }
             }
             Err(error) => Ok(Err(error)),
         }
+    }
+
+    /// Dispara sin que el objetivo vuelva a enfocar. `capture_image` siempre pulsa antes a medias
+    /// con autofoco. Devuelve `false` si el usuario interrumpió la espera.
+    pub(super) fn shoot_as_focused(&mut self, (press, releases): &Release) -> Step<Result<bool>> {
+        self.ensure_capture_target()?;
+        self.release_autofocus()?;
+        self.settle_capture()?;
+        let limit = self.shot_limit();
+        self.expect_shot(limit);
+        let pressed = self.backend.set_config(press.0, &press.1);
+        // También si dio error: pudo haberse ejecutado a medias.
+        self.release_shutter(releases, &[], pressed.is_ok())?;
+        match pressed {
+            Ok(()) => self.wait_for_shot(limit),
+            Err(error) => {
+                self.no_shot();
+                if matches!(error, Error::Disconnected) {
+                    return self.lost();
+                }
+                Ok(Err(error))
+            }
+        }
+    }
+
+    /// Lo que puede tardar en aparecer el archivo de un disparo con la velocidad elegida.
+    fn shot_limit(&self) -> Duration {
+        let node = self.config.as_ref().and_then(|c| c.find("shutterspeed"));
+        let exposure = match node.map(|n| &n.kind) {
+            Some(ConfigKind::Choice { value, .. }) => seconds(value).unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        // La reducción de ruido en exposiciones largas dura otro tanto.
+        SHOT_MARGIN + exposure * 2
     }
 
     pub(super) fn autofocus(&mut self) -> Step {
@@ -221,40 +277,76 @@ impl Worker {
     }
 
     pub(super) fn set_movie(&mut self, on: bool) -> Step {
-        let choice = if on {
-            self.choose("movierecordtarget", &["Card"], (3, 2))
+        if on {
+            self.start_movie()
         } else {
-            self.choose("movierecordtarget", &["None"], (3, 0))
-        };
-        let value = match choice {
+            self.stop_movie()
+        }
+    }
+
+    // El fallo se comunica antes que el estado: quien espera el estado no debe darlo por bueno.
+
+    fn start_movie(&mut self) -> Step {
+        let value = match self.choose("movierecordtarget", &["Card"], (3, 2)) {
             Ok(value) => value,
             Err(error) => {
+                self.fail("Grabar vídeo", error)?;
                 self.out.emit(Event::MovieState(self.movie));
-                return self.fail("Grabar vídeo", error);
+                return Ok(());
             }
         };
-        if on && !self.live.on {
+        if !self.live.on {
             self.toggle_viewfinder(true)?;
         }
-        let result = self.apply("movierecordtarget", &value);
-        if result.is_ok() {
-            self.movie = on;
-        }
-        if !self.movie && !self.live.on {
-            self.toggle_viewfinder(false)?;
-        }
-        self.out.emit(Event::MovieState(self.movie));
-        match result {
-            Err(error) if on && !matches!(error, Error::Disconnected) => {
+        match self.apply("movierecordtarget", &value) {
+            Ok(()) => self.movie = true,
+            Err(Error::Disconnected) => return self.lost(),
+            Err(error) => {
+                if !self.movie && !self.live.on {
+                    self.toggle_viewfinder(false)?;
+                }
                 self.out.failed(
                     "Grabar vídeo",
                     format!("{error}. Comprueba que la cámara esté en modo de vídeo"),
                 );
-                Ok(())
             }
-            Err(error) => self.fail("Detener la grabación", error),
-            Ok(()) => Ok(()),
         }
+        self.out.emit(Event::MovieState(self.movie));
+        Ok(())
+    }
+
+    /// Insiste: si no se detiene, la cámara graba hasta llenar la tarjeta o agotar la batería.
+    fn stop_movie(&mut self) -> Step {
+        let mut attempt = 0;
+        let error = loop {
+            attempt += 1;
+            let result = self
+                .choose("movierecordtarget", &["None"], (3, 0))
+                .and_then(|value| self.apply("movierecordtarget", &value));
+            match result {
+                Ok(()) => {
+                    self.movie = false;
+                    if !self.live.on {
+                        self.toggle_viewfinder(false)?;
+                    }
+                    self.out.emit(Event::MovieState(false));
+                    return Ok(());
+                }
+                Err(Error::Disconnected) => return self.lost(),
+                Err(error @ Error::Unsupported(_)) => break error,
+                Err(error) if attempt >= STOP_ATTEMPTS => break error,
+                Err(_) => std::thread::sleep(RETRY_PAUSE),
+            }
+        };
+        self.out.failed(
+            "Detener la grabación",
+            format!("{error}. Detenla desde la cámara si sigue grabando"),
+        );
+        // Si la grabación no la empezó esta sesión, no se sabe en qué quedó.
+        if self.movie {
+            self.out.emit(Event::MovieState(true));
+        }
+        Ok(())
     }
 
     pub(super) fn sync_clock(&mut self) -> Step {
@@ -305,9 +397,24 @@ impl Worker {
 
     /// Formas de abrir el obturador, con las de cerrarlo que corresponden a cada una.
     /// libgphoto2 2.5.34 llama «Press Full MF» (sin autofoco) a lo que antes era «Press Full».
-    pub(super) fn bulb_actions(&mut self) -> Result<Vec<(Action, Vec<Action>)>> {
-        const REMOTE: &str = "eosremoterelease";
-        let mut actions = Vec::new();
+    pub(super) fn bulb_actions(&mut self) -> Result<Vec<Release>> {
+        let mut actions: Vec<Release> = self.manual_release()?.into_iter().collect();
+        match self.node("bulb") {
+            Ok(_) => actions.push((
+                ("bulb", ConfigValue::Toggle(true)),
+                vec![("bulb", ConfigValue::Toggle(false))],
+            )),
+            Err(Error::Unsupported(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if actions.is_empty() {
+            return Err(Error::Unsupported("exposición bulb desde el PC".into()));
+        }
+        Ok(actions)
+    }
+
+    /// Disparador remoto sin autofoco, si la cámara lo ofrece.
+    pub(super) fn manual_release(&mut self) -> Result<Option<Release>> {
         match self.node(REMOTE) {
             Ok(node) => {
                 let modern = choice_count(&node) == 8;
@@ -323,26 +430,25 @@ impl Worker {
                     })
                     .map(|value| (REMOTE, ConfigValue::Choice(value)))
                     .collect();
-                if let (Some(press), false) = (press, releases.is_empty()) {
-                    actions.push(((REMOTE, ConfigValue::Choice(press)), releases));
-                }
+                Ok(press
+                    .filter(|_| !releases.is_empty())
+                    .map(|press| ((REMOTE, ConfigValue::Choice(press)), releases)))
             }
-            Err(Error::Unsupported(_)) => {}
-            Err(error) => return Err(error),
+            Err(Error::Unsupported(_)) => Ok(None),
+            Err(error) => Err(error),
         }
-        match self.node("bulb") {
-            Ok(_) => actions.push((
-                ("bulb", ConfigValue::Toggle(true)),
-                vec![("bulb", ConfigValue::Toggle(false))],
-            )),
-            Err(Error::Unsupported(_)) => {}
-            Err(error) => return Err(error),
-        }
-        if actions.is_empty() {
-            return Err(Error::Unsupported("exposición bulb desde el PC".into()));
-        }
-        Ok(actions)
     }
+}
+
+/// Interpreta una velocidad como `1/125`, `0.3` o `30`.
+fn seconds(speed: &str) -> Option<Duration> {
+    let value = match speed.split_once('/') {
+        Some((top, bottom)) => {
+            top.trim().parse::<f64>().ok()? / bottom.trim().parse::<f64>().ok()?
+        }
+        None => speed.trim().parse().ok()?,
+    };
+    Duration::try_from_secs_f64(value).ok()
 }
 
 fn choice_count(node: &ConfigNode) -> usize {

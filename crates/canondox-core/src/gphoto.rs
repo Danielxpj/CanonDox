@@ -100,7 +100,6 @@ fn interpret(failure: &Failure, action: &str, usb: bool) -> Error {
         {
             return Error::Disconnected;
         }
-        // Es el «Device Busy» de PTP (enfocando, escribiendo en la tarjeta), no otro programa.
         sys::GP_ERROR_CAMERA_BUSY => "la cámara está ocupada; inténtalo de nuevo".to_owned(),
         sys::GP_ERROR_FILE_NOT_FOUND => "el archivo no existe en la cámara".to_owned(),
         sys::GP_ERROR_DIRECTORY_NOT_FOUND => "la carpeta no existe en la cámara".to_owned(),
@@ -115,11 +114,17 @@ fn interpret(failure: &Failure, action: &str, usb: bool) -> Error {
         code => format!("falló la operación (código {code})"),
     };
     let detail = failure.detail.trim();
-    Error::Camera(if detail.is_empty() {
+    let message = if detail.is_empty() {
         format!("{action}: {text}")
     } else {
         format!("{action}: {text} ({detail})")
-    })
+    };
+    // Es el «Device Busy» de PTP (enfocando, escribiendo en la tarjeta), no otro programa.
+    if failure.code == sys::GP_ERROR_CAMERA_BUSY {
+        Error::CameraBusy(message)
+    } else {
+        Error::Camera(message)
+    }
 }
 
 fn node_path(port: &str) -> Option<PathBuf> {
@@ -774,7 +779,7 @@ mod tests {
         }
         assert!(matches!(map(-6), Error::Unsupported(what) if what == "x"));
         assert!(matches!(map(-112), Error::Cancelled));
-        assert!(matches!(map(-110), Error::Camera(_)));
+        assert!(matches!(map(-110), Error::CameraBusy(_)));
         assert!(matches!(map(-1), Error::Camera(_)));
         // Sin USB de por medio, un error de lectura no significa que se soltó el cable.
         assert!(matches!(

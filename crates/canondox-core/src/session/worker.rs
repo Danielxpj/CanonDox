@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     CameraBackend, CameraInfo, CameraSignal, Capabilities, ConfigKind, ConfigNode, Error,
-    FileEntry, FileId, Result,
+    FileEntry, FileId, Result, download::Claims,
 };
 use chrono::NaiveDateTime;
 use std::{
@@ -26,6 +26,11 @@ const POLL_WAIT: Duration = Duration::from_millis(20);
 const MAX_LIVE_FAILURES: u32 = 10;
 const MAX_POLL_ERRORS: u32 = 20;
 const ADD_RETRIES: u32 = 4;
+/// Tras el primer archivo de un disparo, cuánto se espera a que la cámara dé la toma por terminada.
+/// No todas lo avisan.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+const SETTLE_TAIL: Duration = Duration::from_millis(100);
+const TARGET_RETRY: Duration = Duration::from_millis(500);
 
 /// La cámara ya no está; termina la sesión.
 #[derive(Debug)]
@@ -103,6 +108,18 @@ pub(super) struct Worker {
     pub af_release: Option<Instant>,
     /// Ya se revisó (o lo eligió el usuario) dónde guarda la cámara los disparos remotos.
     pub target_checked: bool,
+    pub target_retries: u32,
+    target_due: Option<Instant>,
+    /// La cámara todavía puede estar entregando la última toma, como mucho hasta este momento.
+    settling: Option<Instant>,
+    /// Falta saber qué archivo creó el último disparo: será el próximo que anuncie la cámara.
+    pub unnamed_shot: bool,
+    /// Qué foto ocupa cada ruta de destino, para todos los lotes de la sesión.
+    pub claims: Claims,
+    /// Último valor comunicado con `TetherQueue`.
+    tether_queue: usize,
+    /// El turno anterior fue de la secuencia.
+    sequence_ran: bool,
     retries: Vec<Retry>,
     poll: Poll,
     reload: Reload,
@@ -170,6 +187,13 @@ impl Worker {
             movie: false,
             af_release: None,
             target_checked: false,
+            target_retries: 0,
+            target_due: None,
+            settling: None,
+            unnamed_shot: false,
+            claims: Claims::default(),
+            tether_queue: 0,
+            sequence_ran: false,
             retries: Vec::new(),
             poll: Poll {
                 next: now,
@@ -206,7 +230,17 @@ impl Worker {
 
     fn serve(&mut self) -> Step {
         self.refresh()?;
+        // Cuanto antes: hasta entonces también las fotos hechas con el botón de la cámara pueden
+        // quedarse sin escribir en la tarjeta.
+        if self.info.capabilities.config {
+            self.ensure_capture_target()?;
+        }
         loop {
+            let tether_queue = self.tether_queue();
+            if tether_queue != self.tether_queue {
+                self.tether_queue = tether_queue;
+                self.out.emit(Event::TetherQueue(tether_queue));
+            }
             self.inbox.drain(&self.out);
             if self.inbox.close {
                 return Ok(());
@@ -216,6 +250,9 @@ impl Worker {
             }
             if std::mem::take(&mut self.inbox.cancel_downloads) {
                 self.cancel_requested_downloads();
+            }
+            if std::mem::take(&mut self.inbox.cancel_uploads) {
+                self.cancel_file_ops(|op| matches!(op, FileOp::Upload { .. }));
             }
             if std::mem::take(&mut self.inbox.cancel_sequence) {
                 self.cancel_sequences()?;
@@ -232,8 +269,15 @@ impl Worker {
             return self.start_sequence(sequence);
         }
         if self.sequence.as_ref().is_some_and(|s| s.due <= now) {
-            return self.sequence_step();
+            // Si la cámara va justa los disparos se encadenan: entre uno y otro se atiende al menos
+            // una orden, para que los controles no queden muertos.
+            let yields = self.sequence_ran && !self.exclusive() && !self.inbox.queue.is_empty();
+            if !yields {
+                self.sequence_ran = true;
+                return self.sequence_step();
+            }
         }
+        self.sequence_ran = false;
         if self.live.on && self.live.next <= now {
             self.live_step()?;
         }
@@ -252,6 +296,9 @@ impl Worker {
         }
         let calm = self.window().is_none_or(|w| w > Duration::from_secs(1));
         if calm {
+            if self.target_due.is_some_and(|due| due <= now) {
+                return self.ensure_capture_target();
+            }
             if self.reload.due.is_some_and(|due| due <= now) {
                 return self.reload_config();
             }
@@ -306,6 +353,7 @@ impl Worker {
             self.af_release,
             self.reload.due.filter(|_| calm),
             self.storages_due.filter(|_| calm),
+            self.target_due.filter(|_| calm),
             self.retries.iter().map(|r| r.due).min(),
         ]
         .into_iter()
@@ -369,8 +417,21 @@ impl Worker {
     fn handle_signal(&mut self, signal: CameraSignal) -> Step {
         match signal {
             CameraSignal::Timeout => {}
-            CameraSignal::FileAdded(id) => self.add_file(id, true, 0)?,
-            CameraSignal::CaptureComplete => self.schedule_storages(),
+            CameraSignal::FileAdded(id) => {
+                if std::mem::take(&mut self.unnamed_shot) {
+                    self.out.emit(Event::Captured(id.clone()));
+                    if self.settling.is_some() {
+                        self.shot_taken();
+                    }
+                }
+                self.add_file(id, true, 0)?;
+            }
+            CameraSignal::CaptureComplete => {
+                // Puede llegar justo antes que el segundo archivo de la toma.
+                let end = Instant::now() + SETTLE_TAIL;
+                self.settling = self.settling.map(|until| until.min(end));
+                self.schedule_storages();
+            }
             CameraSignal::Other(text) => {
                 if is_config_change(&text) {
                     self.schedule_reload(Duration::from_millis(700), false);
@@ -378,6 +439,78 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Se acaba de disparar: en RAW+JPEG el segundo archivo está por llegar.
+    pub(super) fn shot_taken(&mut self) {
+        self.settling = Some(Instant::now() + SETTLE_LIMIT);
+        self.poll.next = Instant::now();
+    }
+
+    /// Conviene esperar antes del siguiente paso de una secuencia: la cámara no ha terminado.
+    pub(super) fn is_settling(&self) -> bool {
+        self.poll.supported && self.settling.is_some_and(|until| until > Instant::now())
+    }
+
+    /// Recoge todo lo anunciado por la cámara antes de volver a disparar: libgphoto2 descarta los
+    /// avisos sin leer al empezar cada captura, y con ellos el segundo archivo de la toma anterior.
+    pub(super) fn settle_capture(&mut self) -> Step {
+        while self.is_settling() {
+            self.inbox.drain(&self.out);
+            if self.inbox.interrupted() {
+                break;
+            }
+            self.poll_blocking()?;
+        }
+        self.settling = None;
+        if self.poll.supported {
+            self.poll_signals(Duration::from_millis(1))?;
+        }
+        Ok(())
+    }
+
+    /// Se disparó sin que la cámara diga qué archivo creó; llegará antes de `limit`.
+    pub(super) fn expect_shot(&mut self, limit: Duration) {
+        self.unnamed_shot = true;
+        self.settling = Some(Instant::now() + limit);
+        self.poll.next = Instant::now();
+    }
+
+    /// Al final no hubo disparo.
+    pub(super) fn no_shot(&mut self) {
+        self.unnamed_shot = false;
+        self.settling = None;
+    }
+
+    /// Espera el archivo de `expect_shot`. Devuelve `false` si se interrumpió.
+    pub(super) fn wait_for_shot(&mut self, limit: Duration) -> Step<Result<bool>> {
+        let until = Instant::now() + limit;
+        while self.unnamed_shot && self.poll.supported {
+            self.inbox.drain(&self.out);
+            if self.inbox.interrupted() || self.inbox.cancel_sequence {
+                return Ok(Ok(false));
+            }
+            if Instant::now() >= until {
+                self.no_shot();
+                return Ok(Err(Error::Camera("la cámara no entregó la foto".into())));
+            }
+            self.poll_blocking()?;
+        }
+        Ok(Ok(true))
+    }
+
+    fn poll_blocking(&mut self) -> Step {
+        let started = Instant::now();
+        self.poll_signals(POLL_WAIT)?;
+        // Un error vuelve al instante; sin pausa se insistiría sin descanso.
+        if started.elapsed() < Duration::from_millis(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_target(&mut self, retry: bool) {
+        self.target_due = retry.then(|| Instant::now() + TARGET_RETRY);
     }
 
     /// Anuncia un archivo nuevo una sola vez, aunque lo comuniquen la captura y un aviso.
@@ -440,8 +573,8 @@ impl Worker {
                 }
                 Err(error) => self.fail("Leer datos EXIF", error),
             },
-            Command::Download { files, options } => {
-                self.jobs.push_back(PendingJob { files, options });
+            Command::Download { .. } | Command::Delete(_) => {
+                self.queue_transfer(command);
                 Ok(())
             }
             Command::Upload { folder, sources } => {
@@ -453,18 +586,6 @@ impl Worker {
                     done: 0,
                     total,
                 });
-                Ok(())
-            }
-            Command::Delete(ids) => {
-                self.file_ops.push_back(FileOp::Delete {
-                    ids: ids.into(),
-                    deleted: 0,
-                    failures: Vec::new(),
-                });
-                if !self.file_op_ready() {
-                    self.out
-                        .notice("El borrado empezará cuando terminen las descargas pendientes");
-                }
                 Ok(())
             }
             Command::MakeDir { parent, name } => {
@@ -502,6 +623,7 @@ impl Worker {
             | Command::CancelThumbnails
             | Command::Cancel
             | Command::CancelDownloads
+            | Command::CancelUpload
             | Command::CancelSequence
             | Command::Close => Ok(()),
         }
@@ -580,7 +702,10 @@ impl Worker {
 
     pub(super) fn set_live(&mut self, on: bool) -> Step {
         if self.live.on != on {
-            self.toggle_viewfinder(on)?;
+            // Grabar necesita el visor de la cámara; se apagará al detener la grabación.
+            if on || !self.movie {
+                self.toggle_viewfinder(on)?;
+            }
             self.live = Live {
                 on,
                 next: Instant::now(),

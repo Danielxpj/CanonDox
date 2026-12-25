@@ -14,6 +14,7 @@ struct FakeFetcher {
     options: DownloadOptions,
     counter: u64,
     counters: Arc<Mutex<Vec<u64>>>,
+    confirmed: bool,
 }
 
 impl Fetcher for FakeFetcher {
@@ -27,11 +28,27 @@ impl Fetcher for FakeFetcher {
         self.counters.lock().unwrap().push(self.counter);
         let path = self.options.destination.join(&file.id.name);
         let _ = std::fs::remove_file(&path);
+        self.confirmed = false;
+        if self.options.session == "omitir" {
+            let reason = "ya existe un archivo distinto".into();
+            return Ok((FileOutcome::Skipped { reason }, false));
+        }
+        if let Some(limit) = self.options.session.strip_prefix("disco lleno tras ")
+            && self.counter > limit.parse().unwrap()
+        {
+            // Avanza un poco antes de fallar, como una transferencia real.
+            for done in 0..20 {
+                progress(done, file.size);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err(Error::Io(std::io::ErrorKind::StorageFull.into()));
+        }
         match backend.download(&file.id, &path, progress) {
             Ok(()) => {
                 if self.options.delete_after {
                     backend.delete(&file.id)?;
                 }
+                self.confirmed = true;
                 Ok((FileOutcome::Saved { path }, self.options.delete_after))
             }
             Err(error @ (Error::Cancelled | Error::Disconnected)) => Err(error),
@@ -48,6 +65,9 @@ impl Fetcher for FakeFetcher {
     }
     fn set_counter(&mut self, value: u64) {
         self.counter = value;
+    }
+    fn copy_confirmed(&self) -> bool {
+        self.confirmed
     }
 }
 
@@ -74,6 +94,7 @@ impl Rig {
                 options,
                 counter: 0,
                 counters: shared.clone(),
+                confirmed: false,
             }))
         });
         let session = Session::spawn_with(move || Ok(backend), factory);
@@ -898,4 +919,378 @@ fn uploads_are_announced_but_not_downloaded_back() {
     assert_eq!(rig.count(is_added), 1);
     assert_eq!(rig.count(is_failed), 1);
     assert!(!rig.dir.path().join("SUBIDA.TXT").exists());
+}
+
+fn fetch_and_delete(rig: &Rig, files: Vec<FileEntry>, options: DownloadOptions) {
+    let ids = files.iter().map(|f| f.id.clone()).collect();
+    rig.send(Command::Download { files, options });
+    rig.send(Command::Delete(ids));
+}
+
+fn is_deleted(event: &Event) -> bool {
+    matches!(event, Event::DeleteFinished { .. })
+}
+
+#[test]
+fn what_was_not_downloaded_is_not_deleted() {
+    // Falla un archivo suelto: los demás sí se borran.
+    let mut rig = Rig::new(MockCamera::builder().latency(0.0).failing("IMG_0002.CR3"));
+    fetch_and_delete(&rig, rig.files("CR3", 3), rig.options());
+    let end = rig.until("DeleteFinished", is_deleted);
+    assert!(matches!(
+        end,
+        Event::DeleteFinished {
+            deleted: 2,
+            kept: 1,
+            cancelled: false
+        }
+    ));
+    let left = rig.camera.files();
+    assert_eq!(left.len(), 58);
+    assert!(left.iter().any(|f| f.id.name == "IMG_0002.CR3"));
+    assert_eq!(rig.count(is_failed), 0, "no se intentó borrar el que falló");
+
+    // El lote no puede ni empezar.
+    let mut rig = Rig::fast();
+    let options = DownloadOptions {
+        template: "mala".into(),
+        ..rig.options()
+    };
+    fetch_and_delete(&rig, rig.files("CR3", 3), options);
+    rig.until("DeleteFinished", is_deleted);
+    assert_eq!(rig.camera.files().len(), 60);
+
+    // Un error corta el lote por la mitad: solo se borra lo que llegó antes.
+    let mut rig = Rig::fast();
+    let options = DownloadOptions {
+        session: "disco lleno tras 1".into(),
+        ..rig.options()
+    };
+    fetch_and_delete(&rig, rig.files("CR3", 3), options);
+    assert!(rig.summary().cancelled);
+    let end = rig.until("DeleteFinished", is_deleted);
+    assert!(matches!(
+        end,
+        Event::DeleteFinished {
+            deleted: 1,
+            kept: 2,
+            ..
+        }
+    ));
+    assert_eq!(rig.camera.files().len(), 59);
+}
+
+#[test]
+fn a_delete_sent_during_the_failing_transfer_also_waits() {
+    let mut rig = Rig::new(MockCamera::builder().latency(1.0));
+    let files = rig.files("CR3", 1);
+    let id = files[0].id.clone();
+    let options = DownloadOptions {
+        session: "disco lleno tras 0".into(),
+        ..rig.options()
+    };
+    rig.send(Command::Download { files, options });
+    rig.until("avance", |e| matches!(e, Event::DownloadProgress { .. }));
+    rig.send(Command::Delete(vec![id]));
+    rig.until("DeleteFinished", is_deleted);
+    assert_eq!(rig.camera.files().len(), 60);
+}
+
+#[test]
+fn cancelling_a_download_also_spares_its_files() {
+    let mut rig = Rig::new(MockCamera::builder().latency(5.0));
+    let files = rig.files("MP4", 1);
+    let id = files[0].id.clone();
+    rig.download(files);
+    rig.until("avance", |e| matches!(e, Event::DownloadProgress { .. }));
+    rig.send(Command::Delete(vec![id]));
+    rig.send(Command::CancelDownloads);
+    // Lo pedido después de cancelar sí se hace.
+    rig.download(rig.files("JPG", 1));
+    assert!(rig.summary().cancelled);
+    assert_eq!(rig.summary().saved, 1);
+    assert_eq!(rig.count(is_deleted), 1);
+    assert_eq!(rig.camera.files().len(), 60);
+}
+
+#[test]
+fn a_skipped_name_is_not_a_copy() {
+    let mut rig = Rig::fast();
+    let options = DownloadOptions {
+        session: "omitir".into(),
+        ..rig.options()
+    };
+    fetch_and_delete(&rig, rig.files("CR3", 1), options);
+    rig.until("DeleteFinished", is_deleted);
+    assert_eq!(rig.camera.files().len(), 60);
+}
+
+#[test]
+fn every_photo_goes_to_the_card_from_the_start() {
+    // La cámara rechaza el cambio un par de veces mientras termina de despertar.
+    let mut rig = Rig::new(MockCamera::builder().latency(0.0).flaky(
+        "capturetarget",
+        "Memory card",
+        2,
+    ));
+    rig.until(
+        "el destino",
+        |e| matches!(e, Event::ConfigChanged { name } if name == "capturetarget"),
+    );
+    let ids = rig.camera.press_shutter();
+    assert!(ids.iter().all(|id| id.folder.ends_with("CANON")), "{ids:?}");
+    rig.gather(2, is_added);
+}
+
+#[test]
+fn a_bracket_keeps_both_files_of_every_shot() {
+    let mut rig = Rig::fast();
+    let options = rig.options();
+    rig.send(Command::Tether(Some(options)));
+    rig.send(bracket(&["1/60", "1/125", "1/250"]));
+    assert!(!rig.finished());
+    rig.gather(6, is_saved);
+    assert_eq!(rig.count(is_added), 6);
+
+    // Y dos disparos sueltos seguidos.
+    rig.send(Command::Capture);
+    rig.send(Command::Capture);
+    rig.gather(10, is_saved);
+}
+
+#[test]
+fn sequences_insist_while_the_camera_is_busy() {
+    let mut rig = Rig::new(
+        MockCamera::builder()
+            .latency(0.0)
+            .flaky("shutterspeed", "1/250", 3)
+            .flaky("manualfocusdrive", "Far 1", 2)
+            .flaky("eosremoterelease", "Press Full MF", 2),
+    );
+    rig.send(bracket(&["1/60", "1/250", "1/125"]));
+    assert!(!rig.finished());
+    assert_eq!(rig.camera.captures().len(), 3);
+    rig.send(Command::RunSequence(Sequence::FocusStack {
+        shots: 2,
+        step: FocusStep::Far1,
+        steps_between: 1,
+        settle: Duration::ZERO,
+    }));
+    assert!(!rig.finished());
+    assert_eq!(rig.camera.captures().len(), 5);
+    assert_eq!(rig.count(is_failed), 0);
+}
+
+fn stack() -> Command {
+    Command::RunSequence(Sequence::FocusStack {
+        shots: 4,
+        step: FocusStep::Far2,
+        steps_between: 1,
+        settle: Duration::ZERO,
+    })
+}
+
+#[test]
+fn a_focus_stack_does_not_refocus() {
+    let mut rig = Rig::fast();
+    rig.send(stack());
+    assert!(!rig.finished());
+    let focus = rig.camera.focused_at();
+    assert_eq!(focus.len(), 4);
+    assert!(focus.windows(2).all(|w| w[1] == w[0] + 9), "{focus:?}");
+    assert_eq!(rig.count(|e| matches!(e, Event::Captured(_))), 4);
+    rig.gather(8, is_added);
+
+    // Sin esa forma de disparar se avisa, porque la pila puede salir mal.
+    let mut rig = Rig::new(
+        MockCamera::builder()
+            .latency(0.0)
+            .without_key("eosremoterelease"),
+    );
+    rig.send(stack());
+    assert!(!rig.finished());
+    assert_eq!(
+        rig.count(|e| matches!(e, Event::Notice(text) if text.contains("autoenfocar"))),
+        1
+    );
+}
+
+#[test]
+fn bulb_needs_the_camera_in_bulb() {
+    let builder = || {
+        MockCamera::builder()
+            .latency(0.0)
+            .without_choice("shutterspeed", "bulb")
+    };
+    for builder in [builder(), builder().without_key("autoexposuremode")] {
+        let mut rig = Rig::new(builder);
+        rig.send(bulb(20));
+        assert!(rig.finished());
+        assert_eq!(rig.count(is_failed), 1);
+        assert!(
+            rig.camera.captures().is_empty(),
+            "no se pulsó el disparador"
+        );
+    }
+    // Con el dial en B solo aparece como valor, o como modo.
+    let mut rig = Rig::new(builder().setting("shutterspeed", "bulb"));
+    rig.send(bulb(20));
+    assert!(!rig.finished());
+    let mut rig = Rig::new(builder().setting("autoexposuremode", "Bulb"));
+    rig.send(bulb(20));
+    assert!(!rig.finished());
+    assert_eq!(rig.count(is_failed), 0);
+}
+
+#[test]
+fn cancelling_downloads_spares_the_automatic_ones() {
+    let mut rig = Rig::new(MockCamera::builder().latency(0.3));
+    let options = rig.options();
+    rig.send(Command::Tether(Some(options)));
+    rig.until("TetherState", |e| matches!(e, Event::TetherState(true)));
+    for _ in 0..4 {
+        rig.camera.press_shutter();
+    }
+    rig.until("avance", |e| matches!(e, Event::DownloadProgress { .. }));
+    rig.download(rig.files("MP4", 1));
+    // También las que quedaron pendientes al desactivarla.
+    rig.send(Command::Tether(None));
+    rig.send(Command::CancelDownloads);
+    rig.gather(8, is_saved);
+    let summaries: Vec<_> = rig
+        .log
+        .iter()
+        .filter_map(|e| match e {
+            Event::DownloadFinished(s) => Some((s.automatic, s.cancelled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries.iter().filter(|s| **s == (false, true)).count(), 1);
+    assert!(summaries.iter().all(|s| *s != (true, true)));
+    let queue = rig.log.iter().rev().find_map(|e| match e {
+        Event::TetherQueue(left) => Some(*left),
+        _ => None,
+    });
+    assert_eq!(queue, Some(0));
+}
+
+#[test]
+fn a_late_timelapse_still_serves_everything_else() {
+    // Cada disparo tarda más que el intervalo.
+    let mut rig = Rig::new(MockCamera::builder().setting("imageformat", "RAW"));
+    rig.send(timelapse(100, None));
+    rig.until("dos disparos", |e| {
+        matches!(e, Event::SequenceProgress { done: 2, .. })
+    });
+    rig.send(Command::SetConfig {
+        name: "iso".into(),
+        value: ConfigValue::Choice("800".into()),
+    });
+    rig.send(Command::LiveView(true));
+    let from = rig.camera.captures().len();
+    rig.until(
+        "iso",
+        |e| matches!(e, Event::ConfigChanged { name } if name == "iso"),
+    );
+    rig.until("vista en vivo", |e| matches!(e, Event::LiveViewState(true)));
+    assert!(rig.camera.captures().len() <= from + 3);
+    rig.send(Command::CancelSequence);
+    assert!(rig.finished());
+}
+
+#[test]
+fn a_recording_never_survives_the_session() {
+    let mut rig = Rig::new(MockCamera::builder().latency(0.0).flaky(
+        "movierecordtarget",
+        "None",
+        3,
+    ));
+    rig.send(Command::Movie(true));
+    rig.until("grabando", |e| matches!(e, Event::MovieState(true)));
+    rig.send(Command::Close);
+    assert_eq!(rig.closed(), None);
+    assert_eq!(
+        rig.camera.setting("movierecordtarget").as_deref(),
+        Some("None")
+    );
+}
+
+#[test]
+fn a_failed_stop_is_never_reported_as_stopped() {
+    let mut rig = Rig::new(MockCamera::builder().latency(0.0).flaky(
+        "movierecordtarget",
+        "None",
+        100,
+    ));
+    rig.send(Command::Movie(false));
+    rig.until("Failed", is_failed);
+    rig.listen(Duration::from_millis(100));
+    assert_eq!(rig.count(|e| matches!(e, Event::MovieState(_))), 0);
+}
+
+#[test]
+fn hiding_live_view_does_not_disturb_a_recording() {
+    let mut rig = Rig::fast();
+    rig.send(Command::LiveView(true));
+    rig.send(Command::Movie(true));
+    rig.send(Command::LiveView(false));
+    rig.until("vista apagada", |e| {
+        matches!(e, Event::LiveViewState(false))
+    });
+    assert!(rig.camera.live_view(), "grabar necesita el visor");
+    rig.send(Command::Movie(false));
+    rig.until("detenido", |e| matches!(e, Event::MovieState(false)));
+    assert!(!rig.camera.live_view());
+}
+
+#[test]
+fn uploads_end_exactly_once_and_can_be_cancelled_alone() {
+    let mut rig = Rig::new(MockCamera::builder());
+    let sources: Vec<_> = (0..40)
+        .map(|n| {
+            let path = rig.dir.path().join(format!("SUBIDA{n}.TXT"));
+            std::fs::write(&path, b"hola").unwrap();
+            path
+        })
+        .collect();
+    let folder = "/store_00020001/DCIM/100CANON".to_owned();
+    for sources in [sources[..30].to_vec(), sources[30..].to_vec()] {
+        rig.send(Command::Upload {
+            folder: folder.clone(),
+            sources,
+        });
+    }
+    rig.until("avance", |e| {
+        matches!(e, Event::UploadProgress { done: 2, .. })
+    });
+    rig.send(timelapse(60_000, None));
+    rig.send(Command::CancelUpload);
+    let is_end = |e: &Event| {
+        matches!(
+            e,
+            Event::UploadFinished {
+                cancelled: true,
+                ..
+            }
+        )
+    };
+    rig.gather(2, is_end);
+    assert_eq!(
+        rig.count(|e| matches!(e, Event::SequenceFinished { .. })),
+        0
+    );
+    rig.send(Command::Upload {
+        folder,
+        sources: sources[38..].to_vec(),
+    });
+    rig.until("fin", |e| {
+        matches!(
+            e,
+            Event::UploadFinished {
+                done: 2,
+                total: 2,
+                cancelled: false
+            }
+        )
+    });
 }

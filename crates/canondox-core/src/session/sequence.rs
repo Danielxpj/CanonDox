@@ -2,10 +2,10 @@
 //! modo que la vista en vivo y los demás comandos siguen atendidos.
 use super::{
     Event, FocusStep, Sequence,
-    eos::{Action, parse_value, pick, value_of},
+    eos::{Action, Release, parse_value, pick, value_of},
     worker::{Step, Worker},
 };
-use crate::{ConfigNode, ConfigValue, Error, Result};
+use crate::{ConfigKind, ConfigNode, ConfigValue, Error, Result};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -13,6 +13,10 @@ use std::{
 
 /// Fallos seguidos que hacen abandonar un timelapse; uno suelto no debe arruinar la noche.
 const MAX_FAILURES: u32 = 5;
+/// Recién hecha una foto la cámara puede rechazar órdenes unos instantes.
+const BUSY_RETRIES: u32 = 25;
+const BUSY_PAUSE: Duration = Duration::from_millis(200);
+const SETTLE_PAUSE: Duration = Duration::from_millis(20);
 const LIVE_WARMUP: Duration = Duration::from_millis(600);
 /// Los motores de enfoque ignoran órdenes demasiado seguidas.
 const FOCUS_GAP: Duration = Duration::from_millis(120);
@@ -23,6 +27,8 @@ pub(super) struct ActiveSequence {
     done: u32,
     total: Option<u32>,
     pub due: Instant,
+    /// Veces seguidas que la cámara respondió «ocupada» al paso actual.
+    busy: u32,
 }
 
 enum Kind {
@@ -43,6 +49,8 @@ enum Kind {
         steps_between: u32,
         settle: Duration,
         moves_left: u32,
+        /// Forma de disparar sin reenfocar; `None` si la cámara no la ofrece.
+        release: Option<Release>,
         /// La vista en vivo la encendió la secuencia.
         own_live: bool,
     },
@@ -55,6 +63,15 @@ impl ActiveSequence {
     }
     pub fn uses(&self, name: &str) -> bool {
         matches!(&self.kind, Kind::Bracket { key, .. } if key == name)
+    }
+    /// Deja el paso para dentro de un momento si solo falló porque la cámara estaba ocupada.
+    fn postpone(&mut self, error: &Error) -> bool {
+        if !matches!(error, Error::CameraBusy(_)) || self.busy >= BUSY_RETRIES {
+            return false;
+        }
+        self.busy += 1;
+        self.due = Instant::now() + BUSY_PAUSE;
+        true
     }
 }
 
@@ -100,6 +117,15 @@ impl Worker {
                 if let Err(error) = self.node("manualfocusdrive") {
                     return self.reject("Apilado de enfoque", error);
                 }
+                let release = match self.manual_release() {
+                    Ok(release) => release,
+                    Err(error) => return self.reject("Apilado de enfoque", error),
+                };
+                if release.is_none() {
+                    self.out.notice(
+                        "Esta cámara no permite disparar sin autoenfocar: puede deshacer el movimiento del enfoque en cada foto",
+                    );
+                }
                 self.release_autofocus()?;
                 let own_live = !self.live.on;
                 if own_live {
@@ -110,6 +136,7 @@ impl Worker {
                     steps_between,
                     settle: settle.min(MAX_WAIT),
                     moves_left: 0,
+                    release,
                     own_live,
                 };
                 let warmup = if own_live {
@@ -126,6 +153,7 @@ impl Worker {
             done: 0,
             total,
             due,
+            busy: 0,
         });
         if total == Some(0) {
             return self.end_sequence(false);
@@ -169,7 +197,12 @@ impl Worker {
         let Some(mut active) = self.sequence.take() else {
             return Ok(());
         };
-        let finished = self.advance(&mut active);
+        let finished = if self.is_settling() {
+            active.due = Instant::now() + SETTLE_PAUSE;
+            Ok(None)
+        } else {
+            self.advance(&mut active)
+        };
         self.sequence = Some(active);
         match finished {
             Ok(None) => Ok(()),
@@ -209,11 +242,12 @@ impl Worker {
                     return Ok(Some(false));
                 }
                 // Los disparos se atan al inicio y no al anterior, para no acumular deriva. Los
-                // turnos que ya pasaron enteros se saltan en vez de recuperarse en ráfaga.
+                // turnos que ya pasaron se saltan en vez de recuperarse en ráfaga: el próximo siempre
+                // está por venir, y hasta entonces se atiende todo lo demás.
                 let passed = start.elapsed().as_nanos() / interval.as_nanos();
                 let passed = u32::try_from(passed).unwrap_or(u32::MAX);
                 let next = slot.saturating_add(1);
-                *slot = next.max(passed);
+                *slot = next.max(passed.saturating_add(1));
                 if *slot > next && !*late {
                     *late = true;
                     self.out.notice(
@@ -230,29 +264,36 @@ impl Worker {
                 Ok(None)
             }
             Kind::Bracket { key, values, .. } => {
-                let Some(value) = values.pop_front() else {
+                let Some(value) = values.front() else {
                     return Ok(Some(false));
                 };
-                let shot = match self.apply(key, &value) {
+                let shot = match self.apply(key, value) {
                     Ok(()) => self.shoot()?.map(|_| ()),
                     Err(error) => Err(error),
                 };
                 if let Err(error) = shot {
+                    if active.postpone(&error) {
+                        return Ok(None);
+                    }
                     self.fail("Horquillado", error)?;
                     return Ok(Some(true));
                 }
+                values.pop_front();
+                let finished = values.is_empty();
+                active.busy = 0;
                 active.done += 1;
                 self.out.emit(Event::SequenceProgress {
                     done: active.done,
                     total: active.total,
                 });
-                Ok(values.is_empty().then_some(false))
+                Ok(finished.then_some(false))
             }
             Kind::FocusStack {
                 step,
                 steps_between,
                 settle,
                 moves_left,
+                release,
                 ..
             } => {
                 if !self.live.on {
@@ -262,18 +303,32 @@ impl Worker {
                 }
                 if *moves_left > 0 {
                     if let Err(error) = self.drive_focus(*step) {
+                        if active.postpone(&error) {
+                            return Ok(None);
+                        }
                         self.fail("Apilado de enfoque", error)?;
                         return Ok(Some(true));
                     }
                     *moves_left -= 1;
+                    active.busy = 0;
                     let pause = if *moves_left == 0 { *settle } else { FOCUS_GAP };
                     active.due = Instant::now() + pause;
                     return Ok(None);
                 }
-                if let Err(error) = self.shoot()? {
-                    self.fail("Apilado de enfoque", error)?;
-                    return Ok(Some(true));
+                let shot = match release {
+                    Some(release) => self.shoot_as_focused(release)?,
+                    None => self.shoot()?.map(|_| true),
+                };
+                match shot {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(true)),
+                    Err(error) if active.postpone(&error) => return Ok(None),
+                    Err(error) => {
+                        self.fail("Apilado de enfoque", error)?;
+                        return Ok(Some(true));
+                    }
                 }
+                active.busy = 0;
                 active.done += 1;
                 self.out.emit(Event::SequenceProgress {
                     done: active.done,
@@ -342,6 +397,7 @@ impl Worker {
     fn run_bulb(&mut self, exposure: Duration) -> Step {
         self.ensure_capture_target()?;
         self.release_autofocus()?;
+        self.settle_capture()?;
         let actions = match self.bulb_actions() {
             Ok(actions) => actions,
             Err(error) => return self.reject("Exposición bulb", error),
@@ -367,6 +423,10 @@ impl Worker {
             // También si la orden de abrir dio error: pudo haberse ejecutado a medias.
             let spare = actions.iter().flat_map(|(_, others)| others);
             lost = self.release_shutter(releases, &spare.collect::<Vec<_>>(), pressed.is_ok());
+            if pressed.is_ok() {
+                self.shot_taken();
+                self.unnamed_shot = true;
+            }
             match pressed {
                 Ok(()) => break,
                 Err(Error::Disconnected) => lost = self.lost(),
@@ -428,7 +488,12 @@ impl Worker {
     /// Insiste hasta cerrar el obturador: dejarlo abierto agota la batería y calienta el sensor.
     /// Tras varios intentos prueba también `spare`, las demás formas de cerrarlo. Con
     /// `opened` = false solo es una precaución: un intento y sin quejarse.
-    fn release_shutter(&mut self, own: &[Action], spare: &[&Action], opened: bool) -> Step {
+    pub(super) fn release_shutter(
+        &mut self,
+        own: &[Action],
+        spare: &[&Action],
+        opened: bool,
+    ) -> Step {
         const ATTEMPTS: u32 = 10;
         let attempts = if opened { ATTEMPTS } else { 1 };
         let mut last = None;
@@ -462,23 +527,53 @@ impl Worker {
         Ok(())
     }
 
-    /// Pone la velocidad en bulb si la cámara lo ofrece; devuelve el valor que hay que reponer.
+    /// Se asegura de que la cámara esté en bulb, eligiéndolo si lo ofrece; devuelve el valor que hay
+    /// que reponer. En cualquier otro modo mantener pulsado el disparador hace una foto normal, o una
+    /// ráfaga, y libgphoto2 no lo impide.
     fn select_bulb_speed(&mut self) -> Result<Option<ConfigValue>> {
         self.load_config()?;
-        let node: ConfigNode = match self.node("shutterspeed") {
-            Ok(node) => node,
-            Err(Error::Unsupported(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        // Con el dial en «B» no aparece como opción, y tampoco hace falta.
-        let Some(bulb) = pick(&node, &["bulb"], (0, 0)).map(ConfigValue::Choice) else {
-            return Ok(None);
-        };
-        let original = value_of(&node);
-        if node.read_only || original.as_ref() == Some(&bulb) {
+        let speed = self.optional_node("shutterspeed")?;
+        let mode = self.optional_node("autoexposuremode")?;
+        // Con el dial en «B» puede no aparecer entre las opciones, solo como valor o como modo.
+        if [&speed, &mode].into_iter().flatten().any(in_bulb) {
             return Ok(None);
         }
-        self.apply("shutterspeed", &bulb)?;
-        Ok(original)
+        let Some(node) = speed else {
+            if mode.is_some() {
+                return Err(not_in_bulb());
+            }
+            self.out
+                .notice("La cámara no dice si está en bulb; comprueba que el dial esté en B");
+            return Ok(None);
+        };
+        match pick(&node, &["bulb"], (0, 0)).map(ConfigValue::Choice) {
+            Some(bulb) if !node.read_only => {
+                self.apply("shutterspeed", &bulb)?;
+                Ok(value_of(&node))
+            }
+            _ => Err(not_in_bulb()),
+        }
     }
+
+    fn optional_node(&mut self, key: &str) -> Result<Option<ConfigNode>> {
+        match self.node(key) {
+            Ok(node) => Ok(Some(node)),
+            Err(Error::Unsupported(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn in_bulb(node: &ConfigNode) -> bool {
+    let value = match &node.kind {
+        ConfigKind::Choice { value, .. } | ConfigKind::Text { value } => value,
+        _ => return false,
+    };
+    value.to_ascii_lowercase().starts_with("bulb")
+}
+
+fn not_in_bulb() -> Error {
+    Error::Settings(
+        "la cámara no está en bulb: pon el dial en B, o en M para elegirlo desde el PC".into(),
+    )
 }

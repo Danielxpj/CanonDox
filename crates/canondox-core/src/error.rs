@@ -21,6 +21,9 @@ pub enum Error {
     InvalidPath(String),
     #[error("error de la cámara: {0}")]
     Camera(String),
+    /// Está disparando, enfocando o escribiendo en la tarjeta: se puede volver a intentar.
+    #[error("error de la cámara: {0}")]
+    CameraBusy(String),
     #[error("error de ajustes: {0}")]
     Settings(String),
     #[error("error de historial: {0}")]

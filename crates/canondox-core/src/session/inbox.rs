@@ -49,8 +49,9 @@ pub(super) struct Inbox {
     thumb_set: HashSet<FileId>,
     /// Hay que detener lo que esté en curso; lo consume el bucle principal.
     pub cancel: bool,
-    /// Ídem, solo para las descargas o solo para la secuencia.
+    /// Ídem, solo para las descargas, las subidas o la secuencia.
     pub cancel_downloads: bool,
+    pub cancel_uploads: bool,
     pub cancel_sequence: bool,
     pub close: bool,
 }
@@ -72,6 +73,7 @@ impl Inbox {
             thumb_set: HashSet::new(),
             cancel: false,
             cancel_downloads: false,
+            cancel_uploads: false,
             cancel_sequence: false,
             close: false,
         }
@@ -137,6 +139,10 @@ impl Inbox {
                     matches!(c, Command::Download { .. } | Command::Delete(_))
                 });
             }
+            Command::CancelUpload => {
+                self.cancel_uploads = true;
+                self.discard_queued(out, |c| matches!(c, Command::Upload { .. }));
+            }
             Command::CancelSequence => {
                 self.cancel_sequence = true;
                 self.discard_queued(out, |c| matches!(c, Command::RunSequence(_)));
@@ -155,8 +161,8 @@ impl Inbox {
         }
     }
 
-    /// Cancela lo encolado antes de la orden de cancelar que esté en `scope`; lo que llegue después sí se ejecuta. Los borrados
-    /// también caen: pueden depender de una descarga que ya no terminará.
+    /// Cancela lo encolado antes de la orden de cancelar que esté en `scope`; lo que llegue después
+    /// sí se ejecuta. Los borrados también caen: pueden depender de una descarga que ya no terminará.
     fn discard_queued(&mut self, out: &Out, scope: impl Fn(&Command) -> bool) {
         self.queue.retain(|command| {
             if !scope(command) {
@@ -174,15 +180,42 @@ impl Inbox {
                     out.emit(Event::SequenceFinished { cancelled: true });
                     return false;
                 }
+                Command::Upload { sources, .. } => {
+                    out.emit(Event::UploadFinished {
+                        done: 0,
+                        total: sources.len(),
+                        cancelled: true,
+                    });
+                    "Subir archivos"
+                }
+                Command::Delete(ids) => {
+                    out.emit(Event::DeleteFinished {
+                        deleted: 0,
+                        kept: ids.len(),
+                        cancelled: true,
+                    });
+                    "Borrar archivos"
+                }
                 Command::ListFiles => "Listar archivos",
-                Command::Upload { .. } => "Subir archivos",
-                Command::Delete(_) => "Borrar archivos",
                 Command::RemoveDir { .. } => "Borrar carpeta",
                 _ => return true,
             };
             out.failed(action, Error::Cancelled);
             false
         });
+    }
+
+    /// Saca de la cola las órdenes de descargar y borrar, en su orden. Con una cancelación sin
+    /// atender deja las posteriores a ella, que no debe anular.
+    pub fn take_transfers(&mut self) -> Vec<Command> {
+        if self.interrupted() || self.cancel_downloads {
+            return Vec::new();
+        }
+        let (transfers, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|c| matches!(c, Command::Download { .. } | Command::Delete(_)));
+        self.queue = rest.into();
+        transfers
     }
 
     pub fn has_thumbnails(&self) -> bool {

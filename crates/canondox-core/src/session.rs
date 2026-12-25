@@ -65,6 +65,8 @@ pub enum Command {
         folder: String,
         sources: Vec<PathBuf>,
     },
+    /// Espera a las descargas pedidas antes para esos archivos, y conserva en la cámara los que
+    /// acaben sin una copia comprobada en este equipo.
     Delete(Vec<FileId>),
     MakeDir {
         parent: String,
@@ -92,8 +94,10 @@ pub enum Command {
     /// Cancela descarga, subida, listado o secuencia en curso.
     Cancel,
     /// Cancela las descargas pedidas, y los borrados pendientes, que pueden depender de ellas.
-    /// No toca la secuencia ni las fotos que esperan la descarga automática.
+    /// No toca la secuencia ni la descarga automática, tampoco la que ya esté en curso.
     CancelDownloads,
+    /// Cancela las subidas en curso y en espera.
+    CancelUpload,
     /// Detiene la secuencia en curso y las que esperan; las descargas siguen.
     CancelSequence,
     Close,
@@ -135,12 +139,27 @@ pub enum Event {
         file: FileId,
         outcome: FileOutcome,
     },
-    /// Exactamente uno por cada `Command::Download`, también si se canceló antes de empezar.
+    /// Exactamente uno por cada `Command::Download`, también si se canceló antes de empezar, y uno
+    /// por cada lote de la descarga automática (`automatic`).
     DownloadFinished(DownloadSummary),
     UploadProgress {
         done: usize,
         total: usize,
     },
+    /// Exactamente uno por cada `Command::Upload`. `done` cuenta los archivos ya intentados.
+    UploadFinished {
+        done: usize,
+        total: usize,
+        cancelled: bool,
+    },
+    /// Exactamente uno por cada `Command::Delete`. `kept` = conservados por no tener copia.
+    DeleteFinished {
+        deleted: usize,
+        kept: usize,
+        cancelled: bool,
+    },
+    /// Fotos que la descarga automática tiene por bajar; llega cada vez que cambia.
+    TetherQueue(usize),
     Config(ConfigNode),
     ConfigChanged {
         name: String,
@@ -148,6 +167,8 @@ pub enum Event {
     Captured(FileId),
     LiveFrame(Vec<u8>),
     LiveViewState(bool),
+    /// No llega si falla la orden de detener una grabación que no empezó esta sesión: se ignora si
+    /// la cámara sigue grabando.
     MovieState(bool),
     TetherState(bool),
     /// Disparos hechos; en `Sequence::Bulb`, segundos de exposición.

@@ -1,12 +1,12 @@
 //! Trabajo por lotes: descargas, tether, subidas, borrados y listado.
 use super::{
-    Event,
+    Command, Event,
     inbox::{Inbox, Out},
     worker::{Known, Step, Worker},
 };
 use crate::{
     CameraBackend, CameraInfo, Error, FileEntry, FileId, Result,
-    download::{DownloadOptions, DownloadSummary, Downloader, FileOutcome},
+    download::{Claims, DownloadOptions, DownloadSummary, Downloader, FileOutcome},
     history::History,
 };
 use std::{
@@ -33,6 +33,10 @@ pub(super) trait Fetcher {
     }
     fn counter(&self) -> u64;
     fn set_counter(&mut self, value: u64);
+    /// Consta que la última foto tiene copia en este equipo; si no, no se debe borrar.
+    fn copy_confirmed(&self) -> bool;
+    /// Pasa de un lote al siguiente qué foto ocupa cada ruta.
+    fn swap_claims(&mut self, _: &mut Claims) {}
 }
 
 impl Fetcher for Downloader {
@@ -52,6 +56,12 @@ impl Fetcher for Downloader {
     }
     fn set_counter(&mut self, value: u64) {
         self.counter = value;
+    }
+    fn copy_confirmed(&self) -> bool {
+        Downloader::copy_confirmed(self)
+    }
+    fn swap_claims(&mut self, claims: &mut Claims) {
+        std::mem::swap(&mut self.claims, claims);
     }
 }
 
@@ -86,6 +96,8 @@ pub(super) fn downloader_factory() -> FetcherFactory {
 pub(super) struct PendingJob {
     pub files: Vec<FileEntry>,
     pub options: DownloadOptions,
+    /// Quedó de la descarga automática al desactivarla.
+    pub automatic: bool,
 }
 
 pub(super) struct Job {
@@ -96,7 +108,7 @@ pub(super) struct Job {
     total_bytes: u64,
     summary: DownloadSummary,
     last_progress: Option<Instant>,
-    tether: bool,
+    automatic: bool,
 }
 
 pub(super) struct Tether {
@@ -114,6 +126,8 @@ pub(super) enum FileOp {
     Delete {
         ids: VecDeque<FileId>,
         deleted: usize,
+        /// Conservados porque su descarga no dejó una copia comprobada.
+        kept: usize,
         failures: Vec<String>,
     },
     Upload {
@@ -153,13 +167,14 @@ impl Rate {
 impl Worker {
     pub(super) fn set_tether(&mut self, options: Option<DownloadOptions>) {
         let Some(options) = options else {
-            // Lo que ya había llegado se termina de bajar como un lote normal.
+            // Lo que ya había llegado se termina de bajar en su propio lote.
             if let Some(tether) = self.tether.take()
                 && !tether.pending.is_empty()
             {
                 self.jobs.push_front(PendingJob {
                     files: tether.pending.into(),
                     options: tether.options,
+                    automatic: true,
                 });
             }
             self.out.emit(Event::TetherState(false));
@@ -211,10 +226,10 @@ impl Worker {
                 let files: Vec<_> = tether.pending.drain(..).collect();
                 (files, tether.options.clone(), tether.counter)
             });
-        let (files, options, counter, tether) = match tethered {
+        let (files, options, counter, automatic) = match tethered {
             Some((files, options, counter)) => (files, options, counter, true),
             None => match self.jobs.pop_front() {
-                Some(job) => (job.files, job.options, None, false),
+                Some(job) => (job.files, job.options, None, job.automatic),
                 None => return,
             },
         };
@@ -223,6 +238,7 @@ impl Worker {
                 if let Some(counter) = counter {
                     fetcher.set_counter(counter);
                 }
+                fetcher.swap_claims(&mut self.claims);
                 let total_bytes = files.iter().map(|f| f.size).sum();
                 self.out.emit(Event::DownloadStarted {
                     files: files.len(),
@@ -234,17 +250,22 @@ impl Worker {
                     index: 0,
                     done_bytes: 0,
                     total_bytes,
-                    summary: DownloadSummary::default(),
+                    summary: DownloadSummary {
+                        automatic,
+                        ..Default::default()
+                    },
                     last_progress: None,
-                    tether,
+                    automatic,
                 });
             }
             Err(error) => {
                 self.out.failed("Descargar", error);
                 self.out.emit(Event::DownloadFinished(DownloadSummary {
                     failed: files.len(),
+                    automatic,
                     ..Default::default()
                 }));
+                self.withhold(files.into_iter().map(|f| f.id));
             }
         }
     }
@@ -276,6 +297,7 @@ impl Worker {
         let (inbox, out) = (&mut self.inbox, &self.out);
         let last_progress = &mut job.last_progress;
         let (index, base, total) = (job.index, job.done_bytes, job.total_bytes);
+        let automatic = job.automatic;
         let started = Instant::now();
         let result = job
             .fetcher
@@ -292,7 +314,7 @@ impl Worker {
                         total_bytes: total,
                     });
                 }
-                !(inbox.interrupted() || inbox.cancel_downloads)
+                !(inbox.interrupted() || inbox.cancel_downloads && !automatic)
             });
         for warning in job.fetcher.take_warnings() {
             out.notice(warning);
@@ -325,9 +347,13 @@ impl Worker {
                     file: file.id.clone(),
                     outcome,
                 });
+                let unsaved = !job.fetcher.copy_confirmed();
                 if deleted {
                     job.summary.deleted += 1;
                     self.forget(&file.id);
+                }
+                if unsaved {
+                    self.withhold([file.id]);
                 }
                 if last {
                     self.finish_job(false);
@@ -335,7 +361,7 @@ impl Worker {
                 Ok(true)
             }
             Err(Error::Cancelled) => {
-                self.finish_job(true);
+                self.abort_job();
                 Ok(true)
             }
             Err(error) => {
@@ -346,16 +372,91 @@ impl Worker {
                         message: error.to_string(),
                     },
                 });
-                self.finish_job(true);
+                self.abort_job();
                 self.fail("Descargar", error)?;
                 Ok(true)
             }
         }
     }
 
+    /// Corta el lote en curso; lo que faltaba se queda en la cámara.
+    fn abort_job(&mut self) {
+        let left: Vec<_> = self
+            .job
+            .iter()
+            .flat_map(|job| &job.files[job.index..])
+            .map(|file| file.id.clone())
+            .collect();
+        self.finish_job(true);
+        self.withhold(left);
+    }
+
+    /// Estas fotos acabaron sin copia comprobada: se sacan de los borrados que las esperaban.
+    fn withhold(&mut self, unsaved: impl IntoIterator<Item = FileId>) {
+        // Un borrado pedido durante la transferencia puede seguir en la bandeja de entrada.
+        self.inbox.drain(&self.out);
+        for command in self.inbox.take_transfers() {
+            self.queue_transfer(command);
+        }
+        if !self
+            .file_ops
+            .iter()
+            .any(|op| matches!(op, FileOp::Delete { .. }))
+        {
+            return;
+        }
+        let mut unsaved: HashSet<FileId> = unsaved.into_iter().collect();
+        // Si otro lote la volverá a intentar, decide ese.
+        for id in self.awaited() {
+            unsaved.remove(id);
+        }
+        for op in &mut self.file_ops {
+            if let FileOp::Delete { ids, kept, .. } = op {
+                let before = ids.len();
+                ids.retain(|id| !unsaved.contains(id));
+                *kept += before - ids.len();
+            }
+        }
+    }
+
+    pub(super) fn queue_transfer(&mut self, command: Command) {
+        match command {
+            Command::Download { files, options } => self.jobs.push_back(PendingJob {
+                files,
+                options,
+                automatic: false,
+            }),
+            Command::Delete(ids) => {
+                self.file_ops.push_back(FileOp::Delete {
+                    ids: ids.into(),
+                    deleted: 0,
+                    kept: 0,
+                    failures: Vec::new(),
+                });
+                if !self.file_op_ready() {
+                    self.out
+                        .notice("El borrado empezará cuando terminen las descargas pendientes");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Cuántas fotos faltan por bajar de la descarga automática.
+    pub(super) fn tether_queue(&self) -> usize {
+        let active = self.job.iter().filter(|job| job.automatic);
+        let queued = self.jobs.iter().filter(|job| job.automatic);
+        active
+            .map(|job| job.files.len() - job.index)
+            .chain(queued.map(|job| job.files.len()))
+            .chain(self.tether.iter().map(|t| t.pending.len()))
+            .sum()
+    }
+
     pub(super) fn finish_job(&mut self, cancelled: bool) {
         if let Some(mut job) = self.job.take() {
-            if job.tether
+            job.fetcher.swap_claims(&mut self.claims);
+            if job.automatic
                 && let Some(tether) = self.tether.as_mut()
             {
                 tether.counter = Some(job.fetcher.counter());
@@ -366,44 +467,53 @@ impl Worker {
     }
 
     pub(super) fn cancel_downloads(&mut self) {
+        self.finish_job(true);
         self.cancel_requested_downloads();
+        self.cancel_queued_jobs(true);
         if let Some(tether) = self.tether.as_mut() {
             tether.pending.clear();
         }
     }
 
-    pub(super) fn cancel_requested_downloads(&mut self) {
-        self.finish_job(true);
-        for _ in self.jobs.drain(..) {
-            self.out.emit(Event::DownloadFinished(DownloadSummary {
+    fn cancel_queued_jobs(&mut self, automatic: bool) {
+        let out = &self.out;
+        self.jobs.retain(|job| {
+            if job.automatic != automatic {
+                return true;
+            }
+            out.emit(Event::DownloadFinished(DownloadSummary {
                 cancelled: true,
+                automatic,
                 ..Default::default()
             }));
+            false
+        });
+    }
+
+    pub(super) fn cancel_requested_downloads(&mut self) {
+        if self.job.as_ref().is_some_and(|job| !job.automatic) {
+            self.finish_job(true);
         }
+        self.cancel_queued_jobs(false);
         self.cancel_file_ops(|op| matches!(op, FileOp::Delete { .. }));
     }
 
-    fn awaits_download(&self, id: &FileId) -> bool {
-        let in_job = self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.files[job.index..].iter().any(|f| f.id == *id));
-        in_job
-            || self
-                .jobs
-                .iter()
-                .any(|job| job.files.iter().any(|f| f.id == *id))
-            || self
-                .tether
-                .as_ref()
-                .is_some_and(|t| t.pending.iter().any(|f| f.id == *id))
+    /// Archivos con una descarga pendiente.
+    fn awaited(&self) -> impl Iterator<Item = &FileId> {
+        let active = self.job.iter().flat_map(|job| &job.files[job.index..]);
+        let queued = self.jobs.iter().flat_map(|job| &job.files);
+        let tethered = self.tether.iter().flat_map(|t| &t.pending);
+        active.chain(queued).chain(tethered).map(|file| &file.id)
     }
 
     /// Un borrado nunca adelanta a la descarga pedida antes para el mismo archivo.
     pub(super) fn file_op_ready(&self) -> bool {
         match self.file_ops.front() {
             None => false,
-            Some(FileOp::Delete { ids, .. }) => !ids.iter().any(|id| self.awaits_download(id)),
+            Some(FileOp::Delete { ids, .. }) => {
+                let ids: HashSet<_> = ids.iter().collect();
+                !self.awaited().any(|id| ids.contains(id))
+            }
             Some(FileOp::Upload { .. }) => !self.has_downloads(),
             Some(FileOp::MakeDir { .. } | FileOp::RemoveDir { .. }) => true,
         }
@@ -418,6 +528,7 @@ impl Worker {
             FileOp::Delete {
                 ids,
                 deleted,
+                kept,
                 failures,
             } => {
                 if let Some(id) = ids.pop_front() {
@@ -432,6 +543,20 @@ impl Worker {
                 }
                 if ids.is_empty() {
                     report_failures(&self.out, "Borrar archivos", failures);
+                    match *kept {
+                        0 => {}
+                        1 => self
+                            .out
+                            .notice("1 archivo no se borró de la cámara porque no se descargó"),
+                        n => self.out.notice(format!(
+                            "{n} archivos no se borraron de la cámara porque no se descargaron"
+                        )),
+                    }
+                    self.out.emit(Event::DeleteFinished {
+                        deleted: *deleted,
+                        kept: *kept,
+                        cancelled: false,
+                    });
                     return Ok(());
                 }
             }
@@ -450,6 +575,11 @@ impl Worker {
                     });
                 }
                 if sources.is_empty() {
+                    self.out.emit(Event::UploadFinished {
+                        done: *done,
+                        total: *total,
+                        cancelled: false,
+                    });
                     return Ok(());
                 }
             }
@@ -502,17 +632,29 @@ impl Worker {
                 FileOp::Delete {
                     ids,
                     deleted,
+                    kept,
                     failures,
                 } => {
                     report_failures(&self.out, "Borrar archivos", &failures);
+                    let kept = kept + ids.len();
                     self.out.notice(format!(
-                        "Borrado cancelado: {deleted} borrados, {} sin tocar",
-                        ids.len()
+                        "Borrado cancelado: {deleted} borrados, {kept} sin tocar"
                     ));
+                    self.out.emit(Event::DeleteFinished {
+                        deleted,
+                        kept,
+                        cancelled: true,
+                    });
                 }
-                FileOp::Upload { done, total, .. } => self
-                    .out
-                    .notice(format!("Subida cancelada: {done} de {total} archivos")),
+                FileOp::Upload { done, total, .. } => {
+                    self.out
+                        .notice(format!("Subida cancelada: {done} de {total} archivos"));
+                    self.out.emit(Event::UploadFinished {
+                        done,
+                        total,
+                        cancelled: true,
+                    });
+                }
                 FileOp::MakeDir { .. } => self.out.failed("Crear carpeta", Error::Cancelled),
                 FileOp::RemoveDir { .. } => self.out.failed("Borrar carpeta", Error::Cancelled),
             }

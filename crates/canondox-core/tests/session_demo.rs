@@ -135,7 +135,11 @@ fn downloads_and_then_skips_what_it_already_has() {
 #[test]
 fn hook_problems_reach_the_user_without_failing_the_photo() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, handle) = start(MockCamera::builder().latency(0.0));
+    // Con la tarjeta ya elegida no hay aviso de haberla cambiado.
+    let camera = MockCamera::builder()
+        .latency(0.0)
+        .setting("capturetarget", "Memory card");
+    let (session, handle) = start(camera);
     session.send(Command::Download {
         // Una que ninguna otra prueba baja: comparten el historial.
         files: pick(&handle, &["IMG_0006.CR3"]),

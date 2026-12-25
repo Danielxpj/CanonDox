@@ -89,6 +89,9 @@ pub struct DownloadSummary {
     pub deleted: usize,
     pub bytes: u64,
     pub cancelled: bool,
+    /// Lote de la descarga automática, que nadie pidió con `Command::Download`.
+    #[serde(skip)]
+    pub automatic: bool,
 }
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(60);

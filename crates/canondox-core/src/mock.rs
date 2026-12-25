@@ -42,6 +42,7 @@ pub struct MockBuilder {
     truncate: HashSet<String>,
     failing: HashSet<String>,
     missing: Vec<String>,
+    missing_choices: Vec<(String, String)>,
     settings: Vec<(String, String)>,
     flaky: Vec<(String, String, u32)>,
 }
@@ -77,6 +78,11 @@ impl MockBuilder {
         self.missing.push(key.into());
         self
     }
+    /// Quita una opción de un ajuste, como hace la cámara según la posición del dial.
+    pub fn without_choice(mut self, key: &str, value: &str) -> Self {
+        self.missing_choices.push((key.into(), value.into()));
+        self
+    }
     /// Valor inicial de un ajuste de tipo opción.
     pub fn setting(mut self, key: &str, value: &str) -> Self {
         self.settings.push((key.into(), value.into()));
@@ -93,6 +99,13 @@ impl MockBuilder {
         let mut config = config::tree();
         for key in &self.missing {
             config::remove(&mut config, key);
+        }
+        for (key, value) in &self.missing_choices {
+            if let Some(node) = find_mut(&mut config, key)
+                && let crate::ConfigKind::Choice { choices, .. } = &mut node.kind
+            {
+                choices.retain(|choice| choice != value);
+            }
         }
         for (key, value) in &self.settings {
             if let Some(node) = find_mut(&mut config, key) {
@@ -122,6 +135,7 @@ impl MockBuilder {
                 shutter: None,
                 releases: 0,
                 captures: Vec::new(),
+                focused_at: Vec::new(),
                 next_number,
                 ram_number: 0,
                 transferred: 0,
@@ -169,6 +183,7 @@ struct State {
     shutter: Option<Instant>,
     releases: u32,
     captures: Vec<Instant>,
+    focused_at: Vec<i32>,
     next_number: u32,
     ram_number: u32,
     transferred: u64,
@@ -205,7 +220,7 @@ impl MockHandle {
     /// Pulsa el disparador del cuerpo. Devuelve los archivos creados (dos en RAW+JPEG).
     pub fn press_shutter(&self) -> Vec<FileId> {
         let mut state = self.shared.lock();
-        let ids = state.take_photo(None, false);
+        let ids = state.take_photo(None);
         state
             .signals
             .extend(ids.iter().cloned().map(CameraSignal::FileAdded));
@@ -243,6 +258,10 @@ impl MockHandle {
     /// Momentos de cada disparo hecho en esta conexión.
     pub fn captures(&self) -> Vec<Instant> {
         self.shared.lock().captures.clone()
+    }
+    /// Posición del enfoque en cada disparo.
+    pub fn focused_at(&self) -> Vec<i32> {
+        self.shared.lock().focused_at.clone()
     }
     /// Valor actual de un ajuste de tipo opción.
     pub fn setting(&self, key: &str) -> Option<String> {
@@ -303,12 +322,13 @@ impl State {
         on_card.map(|f| f.entry.size).sum()
     }
 
-    /// Crea los archivos de una foto según el formato elegido.
-    fn take_photo(&mut self, bulb: Option<Duration>, remote: bool) -> Vec<FileId> {
+    /// Crea los archivos de una foto según el formato elegido. Con el PC conectado el destino
+    /// «Internal RAM» vale también para las que se hacen con el botón de la cámara.
+    fn take_photo(&mut self, bulb: Option<Duration>) -> Vec<FileId> {
         let format = choice(&self.config, "imageformat").unwrap_or("L");
         let raw = format.contains("RAW");
         let jpeg = !raw || format.contains('+');
-        let in_ram = remote && choice(&self.config, "capturetarget") == Some("Internal RAM");
+        let in_ram = choice(&self.config, "capturetarget") == Some("Internal RAM");
         let mut exposure = Exposure::read(&self.config);
         if let Some(time) = bulb {
             exposure.seconds = time.as_secs_f64();
@@ -345,6 +365,7 @@ impl State {
         }
         self.next_number = self.next_number % 9999 + 1;
         self.captures.push(Instant::now());
+        self.focused_at.push(self.focus);
         if let Some(node) = find_mut(&mut self.config, "shuttercounter")
             && let crate::ConfigKind::Text { value } = &mut node.kind
         {
@@ -357,10 +378,17 @@ impl State {
     fn release_shutter(&mut self) {
         if let Some(opened) = self.shutter.take() {
             self.releases += 1;
-            let ids = self.take_photo(Some(opened.elapsed()), true);
+            let ids = self.take_photo(Some(opened.elapsed()));
             self.signals
                 .extend(ids.into_iter().map(CameraSignal::FileAdded));
             self.signals.push_back(CameraSignal::CaptureComplete);
+        }
+    }
+
+    /// Antes de disparar la cámara enfoca al sujeto, salvo en manual.
+    fn autofocus(&mut self) {
+        if choice(&self.config, "focusmode") != Some("Manual") {
+            self.focus = 0;
         }
     }
 
@@ -402,7 +430,7 @@ impl State {
                     ));
                 }
                 if self.focusing {
-                    return Err(Error::Busy);
+                    return Err(occupied());
                 }
                 let (direction, size) = step.split_once(' ').unwrap_or(("", "1"));
                 let amount = match size {
@@ -416,7 +444,18 @@ impl State {
             }
             ("eosremoterelease", ConfigValue::Choice(action)) => {
                 if action.starts_with("Press Full") {
-                    self.press_shutter()?;
+                    if !action.ends_with("MF") {
+                        self.autofocus();
+                    }
+                    if choice(&self.config, "shutterspeed") == Some("bulb") {
+                        self.press_shutter()?;
+                    } else {
+                        // Igual que el controlador real, no comprueba el modo: hace una foto normal.
+                        let ids = self.take_photo(None);
+                        self.signals
+                            .extend(ids.into_iter().map(CameraSignal::FileAdded));
+                        self.signals.push_back(CameraSignal::CaptureComplete);
+                    }
                 } else if matches!(action.as_str(), "Release Full" | "Release") {
                     self.release_shutter();
                 }
@@ -489,6 +528,7 @@ impl MockCamera {
             truncate: HashSet::new(),
             failing: HashSet::new(),
             missing: Vec::new(),
+            missing_choices: Vec::new(),
             settings: Vec::new(),
             flaky: Vec::new(),
         }
@@ -738,7 +778,7 @@ impl CameraBackend for MockCamera {
         });
         if let Some((_, _, left)) = rejected {
             *left -= 1;
-            return Err(Error::Busy);
+            return Err(occupied());
         }
         state.writes.push((name.to_owned(), value.clone()));
         if !state.run_action(name, value)?
@@ -753,19 +793,22 @@ impl CameraBackend for MockCamera {
 
     fn capture_image(&mut self) -> Result<FileId> {
         let seconds = {
-            let state = self.shared.busy(0)?;
+            let mut state = self.shared.busy(0)?;
             if state.shutter.is_some() {
-                return Err(Error::Busy);
+                return Err(occupied());
             }
             if choice(&state.config, "shutterspeed") == Some("bulb") {
                 return Err(Error::Camera(
                     "en «bulb» usa una secuencia de exposición larga".into(),
                 ));
             }
+            // Igual que libgphoto2: al empezar una captura se pierden los avisos sin leer.
+            state.signals.clear();
+            state.autofocus();
             Exposure::read(&state.config).seconds.min(2.0)
         };
         let mut state = self.shared.busy(120 + (seconds * 1000.0) as u64)?;
-        let mut ids = state.take_photo(None, true).into_iter();
+        let mut ids = state.take_photo(None).into_iter();
         let first = ids
             .next()
             .ok_or_else(|| Error::Camera("la cámara no guardó ninguna foto".into()))?;
@@ -776,7 +819,9 @@ impl CameraBackend for MockCamera {
 
     fn trigger_capture(&mut self) -> Result<()> {
         let mut state = self.shared.busy(60)?;
-        let ids = state.take_photo(None, true);
+        state.signals.clear();
+        state.autofocus();
+        let ids = state.take_photo(None);
         state
             .signals
             .extend(ids.into_iter().map(CameraSignal::FileAdded));
@@ -788,7 +833,7 @@ impl CameraBackend for MockCamera {
         let (exposure, focus, frame) = {
             let mut state = self.shared.busy(4)?;
             if state.shutter.is_some() {
-                return Err(Error::Busy);
+                return Err(occupied());
             }
             // Pedir un fotograma enciende la vista en vivo, igual que en libgphoto2.
             if !state.live {
@@ -817,6 +862,10 @@ impl CameraBackend for MockCamera {
         }
         Ok(state.signals.pop_front().unwrap_or(CameraSignal::Timeout))
     }
+}
+
+fn occupied() -> Error {
+    Error::CameraBusy("la cámara está ocupada; inténtalo de nuevo".into())
 }
 
 fn number_of(name: &str) -> Option<u32> {
