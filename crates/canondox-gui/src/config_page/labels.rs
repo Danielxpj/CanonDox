@@ -300,8 +300,7 @@ pub fn is_action(node: &ConfigNode) -> bool {
     matches!(node.kind, ConfigKind::Button)
         || matches!(
             node.name.as_str(),
-            "autofocusdrive"
-                | "cancelautofocus"
+            "cancelautofocus"
                 | "manualfocusdrive"
                 | "eosremoterelease"
                 | "opcode"

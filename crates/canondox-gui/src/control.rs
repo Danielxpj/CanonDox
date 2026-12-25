@@ -577,8 +577,7 @@ impl Inner {
             match active_profile() {
                 Ok((name, options)) => {
                     self.toast(&format!(
-                        "Descarga automática con el perfil «{name}» en {}",
-                        options.destination.display()
+                        "Las fotos nuevas se descargarán con el perfil «{name}»"
                     ));
                     self.send(Command::Tether(Some(options)));
                 }

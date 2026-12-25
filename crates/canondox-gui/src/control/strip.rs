@@ -388,11 +388,13 @@ impl Shot {
             .visible(false)
             .build();
         let overlay = gtk::Overlay::builder()
-            .child(&picture)
+            // La foto va superpuesta para que su tamaño natural no cambie el de la tira.
+            .child(&gtk::Box::new(gtk::Orientation::Horizontal, 0))
             .width_request(WIDTH)
             .height_request(HEIGHT)
             .overflow(gtk::Overflow::Hidden)
             .build();
+        overlay.add_overlay(&picture);
         overlay.add_overlay(&waiting);
         overlay.add_overlay(&kinds);
         overlay.add_overlay(&saved);

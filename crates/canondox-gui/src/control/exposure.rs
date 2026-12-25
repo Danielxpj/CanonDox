@@ -386,13 +386,18 @@ impl Tile {
             .css_classes(["flat", "cx-value"])
             .build();
         value.update_property(&[gtk::accessible::Property::Label(dial.title())]);
-        let rows = list.clone();
-        popover.connect_show(move |_| {
+        let (rows, adjustment) = (list.clone(), scroll.vadjustment());
+        popover.connect_map(move |_| {
             // Al abrirse, el popover enfoca su primer elemento; después se lleva la lista al actual.
-            let rows = rows.clone();
+            let (rows, adjustment) = (rows.clone(), adjustment.clone());
             glib::idle_add_local_once(move || {
-                if let Some(row) = rows.selected_row() {
-                    row.grab_focus();
+                let Some(row) = rows.selected_row() else {
+                    return;
+                };
+                row.grab_focus();
+                if let Some(bounds) = row.compute_bounds(&rows) {
+                    let middle = f64::from(bounds.y() + bounds.height() / 2.0);
+                    adjustment.set_value(middle - adjustment.page_size() / 2.0);
                 }
             });
         });

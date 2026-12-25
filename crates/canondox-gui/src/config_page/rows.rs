@@ -127,6 +127,10 @@ impl SettingRow {
         } else {
             match &node.kind {
                 ConfigKind::Choice { .. } => choice(&title, &name, &status, emit),
+                // Un interruptor sugeriría un estado que estas órdenes no tienen.
+                ConfigKind::Toggle { .. } if labels::is_action(node) => {
+                    button(&title, &name, &status, emit)
+                }
                 ConfigKind::Toggle { .. } => toggle(&title, &status, emit),
                 ConfigKind::Range { min, max, step, .. } => {
                     range(&title, &name, (*min, *max, *step), &status, emit)

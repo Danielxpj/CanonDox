@@ -478,7 +478,15 @@ impl Inner {
         if !action {
             self.for_rows(name, |row| row.set_status(Status::Pending));
             sync::watch(self, |this| &this.writes, |this, names| this.fail(names));
+            return;
         }
+        // La orden ya salió: el control vuelve a su reposo para poder repetirla.
+        let (weak, name) = (Rc::downgrade(self), name.to_string());
+        glib::timeout_add_local_once(Duration::from_millis(600), move || {
+            if let Some(this) = weak.upgrade() {
+                this.for_rows(&name, SettingRow::revert);
+            }
+        });
     }
 
     fn on_change(self: &Rc<Self>) -> OnChange {

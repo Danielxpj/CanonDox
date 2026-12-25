@@ -1,7 +1,7 @@
 //! Coordinación entre lo que pide el usuario y lo que informa la cámara.
 use super::labels;
 use canondox_core::{
-    ConfigNode, ConfigValue,
+    ConfigKind, ConfigNode, ConfigValue,
     session::{Command, Session},
 };
 use gtk::glib;
@@ -238,7 +238,17 @@ impl Writes {
             .into_iter()
             .map(|name| {
                 let reported = tree.find(&name).and_then(labels::current);
-                let verdict = pending.settle(&name, reported.as_ref());
+                // Hay interruptores cuyo estado la cámara nunca informa: si no falló, quedó hecho.
+                let silent = matches!(
+                    tree.find(&name).map(|n| &n.kind),
+                    Some(ConfigKind::Toggle { value: None })
+                );
+                let verdict = if silent {
+                    pending.0.remove(&name);
+                    Verdict::Confirmed
+                } else {
+                    pending.settle(&name, reported.as_ref())
+                };
                 (name, verdict)
             })
             .collect()
@@ -406,7 +416,7 @@ mod tests {
             name: "iso".into(),
             label: "ISO Speed".into(),
             read_only: false,
-            kind: canondox_core::ConfigKind::Button,
+            kind: ConfigKind::Button,
         };
         let failed = w.failed("Cambiar «ISO Speed»", "ocupada", Some(&tree));
         assert_eq!(failed, ["iso"]);
