@@ -1,0 +1,22 @@
+[package]
+name = "canondox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+blake3 = "1"
+chrono.workspace = true
+directories = "6"
+gphoto2 = "3.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+kamadak-exif = "0.6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde.workspace = true
+thiserror.workspace = true
+toml = "1"
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
