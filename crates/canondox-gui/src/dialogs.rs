@@ -25,13 +25,26 @@ pub fn confirm_destructive(
     });
 }
 
-pub fn delete_text(files: usize, bytes: u64, not_downloaded: usize) -> (String, String) {
+/// `waiting` son los que esperan a descargarse: solo se eliminan si eso sale bien.
+pub fn delete_text(
+    files: usize,
+    bytes: u64,
+    not_downloaded: usize,
+    waiting: usize,
+) -> (String, String) {
     let heading = if files == 1 {
         "¿Eliminar 1 archivo de la cámara?".to_owned()
     } else {
         format!("¿Eliminar {} archivos de la cámara?", fmt::count(files))
     };
     let warning = match not_downloaded {
+        0 if waiting == files => {
+            "Se están descargando: cada uno se eliminará solo cuando tenga su copia.".to_owned()
+        }
+        0 if waiting > 0 => format!(
+            "Los demás tienen copia en este equipo; {} por descargar se eliminarán solo cuando la tengan.",
+            fmt::count(waiting)
+        ),
         0 => "Todos tienen copia en este equipo.".to_owned(),
         n if n == files && n == 1 => "Todavía no se ha descargado a este equipo.".to_owned(),
         n if n == files => "Ninguno se ha descargado a este equipo.".to_owned(),
@@ -48,6 +61,58 @@ pub fn delete_text(files: usize, bytes: u64, not_downloaded: usize) -> (String, 
             fmt::size(bytes)
         ),
     )
+}
+
+/// Trabajo en curso que se perdería al cerrar la conexión.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Busy {
+    /// Archivos por descargar, contando los de la descarga automática.
+    pub downloads: usize,
+    pub sequence: bool,
+    pub recording: bool,
+    pub shooting: bool,
+    pub uploading: bool,
+    pub deleting: bool,
+}
+
+/// Texto para confirmar el cierre, o `None` si no hay nada que interrumpir.
+pub fn busy_text(busy: &Busy) -> Option<String> {
+    let mut lines = Vec::new();
+    match busy.downloads {
+        0 => {}
+        1 => lines.push("Falta 1 archivo por descargar; seguirá en la cámara.".to_owned()),
+        n => lines.push(format!(
+            "Faltan {} archivos por descargar; seguirán en la cámara.",
+            fmt::count(n)
+        )),
+    }
+    for (on, text) in [
+        (
+            busy.sequence,
+            "Hay una secuencia de disparo en marcha; se interrumpirá.",
+        ),
+        (
+            busy.recording,
+            "La cámara está grabando; se detendrá la grabación.",
+        ),
+        (
+            busy.shooting,
+            "Hay un disparo en curso; se esperará a que termine.",
+        ),
+        (
+            busy.uploading,
+            "Hay archivos subiendo; los que falten no se subirán.",
+        ),
+        (
+            busy.deleting,
+            "Hay archivos eliminándose; los que falten seguirán en la cámara.",
+        ),
+    ] {
+        if on {
+            lines.push(text.to_owned());
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Pide un texto; `valid` decide si se puede aceptar.
@@ -271,10 +336,37 @@ mod tests {
 
     #[test]
     fn delete_states_count_and_risk() {
-        let (heading, body) = delete_text(12, 1_000_000, 3);
+        let (heading, body) = delete_text(12, 1_000_000, 3, 0);
         assert_eq!(heading, "¿Eliminar 12 archivos de la cámara?");
         assert!(body.contains("3 de ellos todavía no"));
-        assert!(delete_text(1, 1, 0).0.contains("1 archivo "));
+        assert!(delete_text(1, 1, 0, 0).0.contains("1 archivo "));
+    }
+
+    #[test]
+    fn deleting_says_what_is_still_downloading() {
+        assert!(delete_text(2, 1, 0, 0).1.contains("Todos tienen copia"));
+        assert!(!delete_text(2, 1, 0, 2).1.contains("tienen copia"));
+        assert!(!delete_text(3, 1, 0, 1).1.contains("Todos tienen copia"));
+    }
+
+    #[test]
+    fn closing_mentions_everything_in_progress() {
+        assert_eq!(busy_text(&Busy::default()), None);
+        let text = |change: fn(&mut Busy)| {
+            let mut busy = Busy::default();
+            change(&mut busy);
+            busy_text(&busy).unwrap()
+        };
+        assert!(text(|b| b.downloads = 1).contains("1 archivo por"));
+        assert!(text(|b| b.sequence = true).contains("secuencia"));
+        assert!(text(|b| b.recording = true).contains("grabando"));
+        assert!(text(|b| b.shooting = true).contains("disparo"));
+        assert!(text(|b| b.uploading = true).contains("subiendo"));
+        let both = text(|b| {
+            b.downloads = 3;
+            b.deleting = true;
+        });
+        assert_eq!(both.lines().count(), 2);
     }
 
     #[test]

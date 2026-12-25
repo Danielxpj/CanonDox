@@ -4,7 +4,14 @@ use canondox_core::{
     settings::{Profile, Settings},
 };
 use gtk::glib;
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc, thread::JoinHandle, time::Duration};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc,
+    thread::JoinHandle,
+    time::Duration,
+};
 
 /// Preferencias propias de la ventana, que el núcleo no conoce.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,28 +92,23 @@ struct Inner {
 pub struct Store(Rc<Inner>);
 
 impl Store {
-    /// El segundo valor es un aviso si los ajustes no se pudieron leer.
-    pub fn load() -> (Self, Option<String>) {
-        let ui_path = glib::user_config_dir().join("canondox/interfaz.ini");
+    /// El segundo valor es un aviso si los ajustes no se pudieron leer. La demostración guarda los
+    /// suyos aparte, para no tocar los de verdad.
+    pub fn load(demo: bool) -> (Self, Option<String>) {
+        let mut dir = glib::user_config_dir().join("canondox");
+        if demo {
+            dir.push("demo");
+        }
+        Self::load_from(&dir)
+    }
+
+    fn load_from(dir: &Path) -> (Self, Option<String>) {
+        let ui_path = dir.join("interfaz.ini");
+        let path = dir.join("config.toml");
         let ui = Ui::load(&ui_path);
-        let (path, settings, warning) = match Settings::default_path() {
-            Err(e) => (None, Settings::default(), Some(e.to_string())),
-            Ok(path) => match Settings::load(&path) {
-                Ok(settings) => (Some(path), settings, None),
-                Err(e) => {
-                    // El archivo dañado se conserva: guardar encima borraría los perfiles del usuario.
-                    let aside = path.with_extension("toml.dañado");
-                    let kept = std::fs::rename(&path, &aside).is_ok();
-                    let text = if kept {
-                        format!("{e}. Se guardó una copia en {}", aside.display())
-                    } else {
-                        e.to_string()
-                    };
-                    (kept.then_some(path), Settings::default(), Some(text))
-                }
-            },
-        };
-        let (saver, thread) = spawn_saver(path, ui_path);
+        // Un archivo dañado ya queda apartado: lo que se cambie ahora se guarda con normalidad.
+        let (settings, warning) = Settings::load_or_default(&path);
+        let (saver, thread) = spawn_saver(path, ui_path, settings.clone(), ui.clone());
         let store = Self(Rc::new(Inner {
             settings: RefCell::new(settings),
             ui: RefCell::new(ui),
@@ -177,26 +179,31 @@ impl Store {
 
 type Saver = (Option<mpsc::Sender<(Settings, Ui)>>, Option<JoinHandle<()>>);
 
-fn spawn_saver(path: Option<PathBuf>, ui_path: PathBuf) -> Saver {
+fn spawn_saver(path: PathBuf, ui_path: PathBuf, settings: Settings, ui: Ui) -> Saver {
     let (tx, rx) = mpsc::channel::<(Settings, Ui)>();
     let spawned = std::thread::Builder::new()
         .name("ajustes".into())
         .spawn(move || {
+            let mut saved = (settings, ui);
             while let Ok(mut last) = rx.recv() {
                 // Junta las pulsaciones seguidas en una sola escritura.
                 while let Ok(newer) = rx.recv_timeout(Duration::from_millis(250)) {
                     last = newer;
                 }
-                if let Some(path) = &path
-                    && let Err(e) = last.0.save(path)
-                {
-                    tracing::error!("no se guardaron los ajustes: {e}");
+                if last.0 != saved.0 {
+                    match save_settings(&path, &saved.0, &last.0) {
+                        Ok(()) => saved.0 = last.0,
+                        Err(e) => tracing::error!("no se guardaron los ajustes: {e}"),
+                    }
                 }
-                if let Some(dir) = ui_path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if let Err(e) = std::fs::write(&ui_path, last.1.to_data()) {
-                    tracing::warn!("no se guardó la interfaz: {e}");
+                if last.1 != saved.1 {
+                    if let Some(dir) = ui_path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match std::fs::write(&ui_path, last.1.to_data()) {
+                        Ok(()) => saved.1 = last.1,
+                        Err(e) => tracing::warn!("no se guardó la interfaz: {e}"),
+                    }
                 }
             }
         });
@@ -207,6 +214,17 @@ fn spawn_saver(path: Option<PathBuf>, ui_path: PathBuf) -> Saver {
             (None, None)
         }
     }
+}
+
+/// Guarda los cambios sin deshacer los que otro programa (la terminal, un editor) haya hecho al
+/// archivo desde que se leyó.
+fn save_settings(path: &Path, base: &Settings, mine: &Settings) -> canondox_core::Result<()> {
+    // Sin archivo, o si está dañado y `save` lo aparta, vale entero lo de esta ventana.
+    let merged = match Settings::load(path) {
+        Ok(disk) if path.exists() => Settings::merged(base, mine, disk),
+        _ => mine.clone(),
+    };
+    merged.save(path)
 }
 
 /// Nombre libre a partir de `base`: "Viajes", "Viajes 2", "Viajes 3"...
@@ -249,5 +267,47 @@ mod tests {
         std::fs::write(&path, ui.to_data()).unwrap();
         assert_eq!(Ui::load(&path), ui);
         assert_eq!(Ui::load(&dir.path().join("nada")), Ui::default());
+    }
+
+    #[test]
+    fn a_damaged_file_does_not_prevent_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "active_profile = [").unwrap();
+        let (store, warning) = Store::load_from(dir.path());
+        assert!(warning.is_some());
+        store.update(|s| s.thumbnail_size = 222);
+        store.flush();
+        assert_eq!(Settings::load(&path).unwrap().thumbnail_size, 222);
+    }
+
+    #[test]
+    fn closing_does_not_undo_changes_made_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (store, _) = Store::load_from(dir.path());
+        let outside = Settings {
+            connect_on_start: false,
+            ..Settings::default()
+        };
+        outside.save(&path).unwrap();
+        // Al salir solo cambia el tamaño de la ventana.
+        store.update_ui(|u| u.width = 900);
+        store.flush();
+        assert_eq!(Settings::load(&path).unwrap(), outside);
+        assert_eq!(Ui::load(&dir.path().join("interfaz.ini")).width, 900);
+
+        let (store, _) = Store::load_from(dir.path());
+        Settings {
+            thumbnail_size: 99,
+            ..outside.clone()
+        }
+        .save(&path)
+        .unwrap();
+        store.update_options(|o| o.session = "boda".into());
+        store.flush();
+        let now = Settings::load(&path).unwrap();
+        assert_eq!(now.thumbnail_size, 99);
+        assert_eq!(now.active().options.session, "boda");
     }
 }

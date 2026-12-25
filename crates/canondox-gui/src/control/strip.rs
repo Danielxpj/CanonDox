@@ -40,6 +40,7 @@ pub struct CaptureStrip {
     shots: RefCell<Vec<Rc<Shot>>>,
     session: RefCell<Option<Session>>,
     on_download: Callback<Vec<FileEntry>>,
+    on_delete: Callback<Vec<FileId>>,
     on_error: Callback<String>,
 }
 
@@ -68,12 +69,17 @@ impl CaptureStrip {
             shots: RefCell::default(),
             session: RefCell::default(),
             on_download: RefCell::default(),
+            on_delete: RefCell::default(),
             on_error: RefCell::default(),
         })
     }
 
     pub fn connect_download(&self, f: impl Fn(Vec<FileEntry>) + 'static) {
         self.on_download.replace(Some(Box::new(f)));
+    }
+
+    pub fn connect_delete(&self, f: impl Fn(Vec<FileId>) + 'static) {
+        self.on_delete.replace(Some(Box::new(f)));
     }
 
     pub fn connect_error(&self, f: impl Fn(String) + 'static) {
@@ -332,6 +338,12 @@ impl CaptureStrip {
         popover.popup();
     }
 
+    #[cfg(test)]
+    pub fn has_picture(&self) -> bool {
+        let shots = self.shots.borrow();
+        shots.iter().any(|s| s.picture.paintable().is_some())
+    }
+
     fn report(&self, message: String) {
         if let Some(f) = self.on_error.borrow().as_ref() {
             f(message);
@@ -354,9 +366,9 @@ impl CaptureStrip {
         let strip = Rc::downgrade(self);
         dialog.connect_response(Some("delete"), move |_, _| {
             if let Some(strip) = strip.upgrade()
-                && let Some(session) = strip.session.borrow().as_ref()
+                && let Some(f) = strip.on_delete.borrow().as_ref()
             {
-                session.send(Command::Delete(ids.clone()));
+                f(ids.clone());
             }
         });
         dialog.present(Some(&self.root));

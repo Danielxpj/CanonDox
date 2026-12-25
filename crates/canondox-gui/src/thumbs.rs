@@ -204,7 +204,10 @@ impl Thumbs {
     }
 
     pub fn failed(&self, id: &FileId) {
-        self.0.in_flight.borrow_mut().remove(id);
+        // Si la pidió otra página no dice nada de esta: la galería quizá pueda leerla después.
+        if self.0.in_flight.borrow_mut().remove(id).is_none() {
+            return;
+        }
         self.0.failed.borrow_mut().insert(id.clone());
         self.finish(id, None);
         self.pump();

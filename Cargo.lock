@@ -249,6 +249,7 @@ dependencies = [
  "async-channel",
  "canondox-core",
  "chrono",
+ "ctrlc",
  "gtk4",
  "image",
  "kamadak-exif",

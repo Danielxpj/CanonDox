@@ -19,8 +19,8 @@ use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
@@ -44,6 +44,12 @@ pub struct Inner {
     flush_pending: Cell<bool>,
     refresh_pending: Cell<bool>,
     listing: Cell<bool>,
+    /// Motivo por el que la última lectura de la tarjeta quedó incompleta.
+    list_error: RefCell<Option<String>>,
+    /// Lo que estaba seleccionado antes de volver a leer la lista.
+    remembered: RefCell<HashSet<FileId>>,
+    /// Hay una consulta al historial en marcha.
+    checking: Cell<bool>,
     /// El usuario ya se movió por la lista; hasta entonces se mantiene arriba mientras carga.
     touched: Cell<bool>,
     roots: RefCell<Vec<String>>,
@@ -63,6 +69,7 @@ pub struct Inner {
     grid: gtk::GridView,
     empty: adw::StatusPage,
     clear_filters: gtk::Button,
+    retry: gtk::Button,
     day_pill: gtk::Label,
     pill_timer: RefCell<Option<glib::SourceId>>,
     places: gtk::ListBox,
@@ -181,7 +188,15 @@ impl Gallery {
             .halign(gtk::Align::Center)
             .css_classes(["pill"])
             .build();
-        let empty = adw::StatusPage::builder().child(&clear_filters).build();
+        let retry = gtk::Button::builder()
+            .label("Reintentar")
+            .halign(gtk::Align::Center)
+            .css_classes(["pill", "suggested-action"])
+            .build();
+        let empty_buttons = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        empty_buttons.append(&retry);
+        empty_buttons.append(&clear_filters);
+        let empty = adw::StatusPage::builder().child(&empty_buttons).build();
         let loading = adw::StatusPage::builder()
             .title("Leyendo la tarjeta")
             .description("Las fotos aparecen a medida que la cámara las informa.")
@@ -420,6 +435,9 @@ impl Gallery {
             flush_pending: Cell::new(false),
             refresh_pending: Cell::new(false),
             listing: Cell::new(false),
+            list_error: RefCell::default(),
+            remembered: RefCell::default(),
+            checking: Cell::new(false),
             touched: Cell::new(false),
             roots: RefCell::default(),
             made: RefCell::default(),
@@ -435,6 +453,7 @@ impl Gallery {
             grid,
             empty,
             clear_filters,
+            retry,
             day_pill,
             pill_timer: RefCell::default(),
             places,
@@ -898,6 +917,15 @@ impl Gallery {
             }
         });
         let weak = Rc::downgrade(inner);
+        inner.retry.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.list_error.take();
+                inner.listing.set(true);
+                inner.bus.send(Act::Send(Command::ListFiles));
+                Gallery(inner).refresh();
+            }
+        });
+        let weak = Rc::downgrade(inner);
         inner.download.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 let gallery = Gallery(inner);
@@ -1166,6 +1194,8 @@ impl Gallery {
                 "Leyendo la tarjeta… {}",
                 fmt::files(inner.files.n_items() as usize)
             )
+        } else if inner.list_error.borrow().is_some() {
+            format!("Lista incompleta: {}", fmt::files(shown.len()))
         } else {
             format!(
                 "{} · {} · {} sin descargar",
@@ -1216,7 +1246,9 @@ impl Gallery {
         } else if listing {
             "cargando"
         } else {
+            let error = inner.list_error.borrow().clone();
             let filtered = total > 0;
+            inner.retry.set_visible(error.is_some());
             inner.empty.set_icon_name(Some(if filtered {
                 "system-search-symbolic"
             } else {
@@ -1233,6 +1265,13 @@ impl Gallery {
                 "Las fotos nuevas aparecerán aquí en cuanto dispares."
             }));
             inner.clear_filters.set_visible(filtered);
+            if let Some(error) = error.filter(|_| !filtered) {
+                inner.empty.set_icon_name(Some("dialog-warning-symbolic"));
+                inner.empty.set_title("No se pudo leer la tarjeta");
+                inner
+                    .empty
+                    .set_description(Some(&glib::markup_escape_text(&error)));
+            }
             "vacio"
         };
         inner.stack.set_visible_child_name(page);
@@ -1528,6 +1567,8 @@ impl Gallery {
         self.clear_files();
         self.0.made.borrow_mut().clear();
         self.0.listing.set(connected);
+        self.0.list_error.take();
+        self.0.remembered.borrow_mut().clear();
         if !connected {
             self.0.capabilities.replace(Capabilities::default());
             self.0.roots.borrow_mut().clear();
@@ -1564,6 +1605,12 @@ impl Gallery {
             }
             Event::Storages(list) => self.set_storages(list),
             Event::FilesReset => {
+                let selected: HashSet<_> = self.picked().iter().map(|i| i.id().clone()).collect();
+                // Si se vuelve a leer antes de terminar no hay selección, pero sí algo recordado.
+                if !selected.is_empty() {
+                    inner.remembered.replace(selected);
+                }
+                inner.list_error.take();
                 inner.touched.set(false);
                 inner.listing.set(true);
                 self.clear_files();
@@ -1579,16 +1626,28 @@ impl Gallery {
                 self.add(entry);
                 self.schedule_flush();
             }
-            Event::FilesDone { .. } => {
-                self.flush();
-                inner.listing.set(false);
-                self.look_up_history();
-                self.schedule_refresh();
+            Event::FilesDone { .. } => self.listed(),
+            Event::Failed { action, message } if action == "Listar archivos" => {
+                inner.list_error.replace(Some(message.clone()));
+                self.listed();
             }
             Event::FileDeleted(id) => self.remove(id),
             Event::Closed { .. } => inner.listing.set(false),
             _ => {}
         }
+    }
+
+    /// Terminó la lectura, completa o no.
+    fn listed(&self) {
+        let inner = &self.0;
+        self.flush();
+        inner.listing.set(false);
+        let remembered = inner.remembered.take();
+        if !remembered.is_empty() && inner.selection.selection().is_empty() {
+            self.select_where(|item| remembered.contains(item.id()));
+        }
+        self.look_up_history();
+        self.schedule_refresh();
     }
 
     fn set_storages(&self, list: &[StorageInfo]) {
@@ -1710,37 +1769,103 @@ impl Gallery {
         self.schedule_refresh();
     }
 
+    /// Las copias pudieron moverse o borrarse mientras se usaba otro programa.
+    pub fn recheck(&self) {
+        if !self.0.listing.get() && !self.0.checking.get() {
+            self.look_up_history();
+        }
+    }
+
+    /// Comprueba que las copias de `items` sigan en el equipo y desmarca las que no.
+    pub async fn confirm_copies(&self, items: &[PhotoItem]) {
+        let copies: Vec<_> = items
+            .iter()
+            .map(|i| i.local().map(|path| (path, i.entry().size)))
+            .collect();
+        let check = move || -> Vec<bool> {
+            copies
+                .iter()
+                .map(|copy| {
+                    copy.as_ref()
+                        .is_none_or(|(path, size)| is_copy(path, *size))
+                })
+                .collect()
+        };
+        // Si no se pudo comprobar, no consta que haya copia.
+        let present = gio::spawn_blocking(check)
+            .await
+            .unwrap_or_else(|_| vec![false; items.len()]);
+        let mut changed = false;
+        for (item, present) in items.iter().zip(present) {
+            if !present {
+                item.set_local(None);
+                changed = true;
+            }
+        }
+        if changed {
+            self.copies_lost();
+        }
+    }
+
+    fn copies_lost(&self) {
+        if self.0.query.borrow().only_new {
+            self.0.filter.changed(gtk::FilterChange::Different);
+        }
+        self.schedule_refresh();
+    }
+
     /// Consulta en otro hilo qué archivos ya se descargaron y siguen en el disco.
     pub fn look_up_history(&self) {
         let cameras = self.0.camera_ids.borrow().clone();
-        let entries: Vec<FileEntry> = self
+        let entries: Vec<(FileEntry, Option<PathBuf>)> = self
             .0
             .by_id
             .borrow()
             .values()
-            .map(|i| i.entry().clone())
+            .map(|i| (i.entry().clone(), i.local()))
             .collect();
         if cameras.is_empty() || entries.is_empty() {
             return;
         }
+        self.0.checking.set(true);
         let weak = Rc::downgrade(&self.0);
         glib::spawn_future_local(async move {
             let found = gio::spawn_blocking(move || find_downloaded(&cameras, &entries)).await;
             let Some(inner) = weak.upgrade() else { return };
             let gallery = Gallery(inner);
+            gallery.0.checking.set(false);
             match found {
                 Ok(Ok(found)) => {
-                    for (id, path) in found {
-                        if let Some(item) = gallery.item(&id) {
-                            item.set_local(Some(path));
+                    let mut lost = false;
+                    for (id, copy) in found {
+                        let Some(item) = gallery.item(&id) else {
+                            continue;
+                        };
+                        match copy {
+                            Copy::Found(path) => item.set_local(Some(path)),
+                            // Entre tanto pudo descargarse de nuevo.
+                            Copy::Gone(path) if item.local().as_ref() == Some(&path) => {
+                                item.set_local(None);
+                                lost = true;
+                            }
+                            Copy::Gone(_) => {}
                         }
                     }
-                    gallery.downloaded_changed();
+                    if lost {
+                        gallery.copies_lost();
+                    } else {
+                        gallery.downloaded_changed();
+                    }
                 }
                 Ok(Err(e)) => tracing::warn!("no se pudo leer el historial: {e}"),
                 Err(_) => tracing::error!("falló la consulta del historial"),
             }
         });
+    }
+
+    #[cfg(test)]
+    pub fn offers_retry(&self) -> bool {
+        self.0.stack.visible_child_name().as_deref() == Some("vacio") && self.0.retry.is_visible()
     }
 
     #[doc(hidden)]
@@ -1752,24 +1877,45 @@ impl Gallery {
     }
 }
 
+/// Lo averiguado sobre la copia de un archivo.
+#[derive(Debug, PartialEq)]
+enum Copy {
+    Found(PathBuf),
+    /// La que se conocía ya no está.
+    Gone(PathBuf),
+}
+
+fn is_copy(path: &Path, size: u64) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && (size == 0 || m.len() == size))
+}
+
+/// `entries` lleva la copia que se conocía de cada archivo.
 fn find_downloaded(
     cameras: &[String],
-    entries: &[FileEntry],
-) -> canondox_core::Result<Vec<(FileId, PathBuf)>> {
+    entries: &[(FileEntry, Option<PathBuf>)],
+) -> canondox_core::Result<Vec<(FileId, Copy)>> {
     let path = History::default_path()?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let history = History::open(&path)?;
+    let history = if path.exists() {
+        Some(History::open(&path)?)
+    } else {
+        None
+    };
     let mut found = Vec::new();
-    for entry in entries {
+    for (entry, known) in entries {
+        let mut copy = None;
         for camera in cameras {
-            if let Some(dest) = history.find(camera, entry)?
+            if let Some(history) = &history
+                && let Some(dest) = history.find(camera, entry)?
                 && dest.exists()
             {
-                found.push((entry.id.clone(), dest));
+                copy = Some(Copy::Found(dest));
                 break;
             }
+        }
+        let gone = || known.clone().filter(|p| !p.exists()).map(Copy::Gone);
+        if let Some(copy) = copy.or_else(gone) {
+            found.push((entry.id.clone(), copy));
         }
     }
     Ok(found)
@@ -1791,5 +1937,47 @@ pub fn display_path(path: &std::path::Path) -> String {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_must_still_be_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        assert!(!is_copy(&path, 4));
+        std::fs::write(&path, "foto").unwrap();
+        assert!(is_copy(&path, 4));
+        assert!(!is_copy(&path, 5));
+        assert!(!is_copy(dir.path(), 0));
+    }
+
+    #[test]
+    fn missing_copies_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("a.jpg");
+        std::fs::write(&here, "foto").unwrap();
+        let entry = |name: &str| FileEntry {
+            id: FileId {
+                folder: "/prueba-copias".into(),
+                name: name.into(),
+            },
+            kind: FileKind::Jpeg,
+            size: 4,
+            modified: None,
+            width: None,
+            height: None,
+        };
+        let gone = dir.path().join("b.jpg");
+        let entries = [
+            (entry("a"), Some(here)),
+            (entry("b"), Some(gone.clone())),
+            (entry("c"), None),
+        ];
+        let found = find_downloaded(&["cámara de prueba".into()], &entries).unwrap();
+        assert_eq!(found, [(entry("b").id, Copy::Gone(gone))]);
     }
 }

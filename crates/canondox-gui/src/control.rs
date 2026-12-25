@@ -6,13 +6,16 @@ mod stage;
 mod strip;
 mod style;
 
-use crate::config_page::sync::{self, Cause};
+use crate::{
+    bus::{Act, Bus},
+    config_page::sync::{self, Cause},
+    store::Store,
+};
 use adw::prelude::*;
 use canondox_core::{
     ConfigValue,
-    download::DownloadOptions,
     session::{Command, Event, Session},
-    settings::Settings,
+    settings::Profile,
 };
 use exposure::ExposurePanel;
 use gtk::{gdk, gio, glib};
@@ -37,6 +40,8 @@ const SNAPSHOT_FOLDER: &str = "Vista en vivo";
 pub struct ControlPage(Rc<Inner>);
 
 struct Inner {
+    bus: Bus,
+    store: Store,
     root: adw::ToastOverlay,
     /// Lugar del cockpit en la página; queda vacío mientras está a pantalla completa.
     dock: adw::Bin,
@@ -69,9 +74,9 @@ struct Inner {
 }
 
 impl ControlPage {
-    pub fn new() -> Self {
+    pub fn new(bus: Bus, store: Store) -> Self {
         style::ensure();
-        let inner = Rc::new(Inner::build());
+        let inner = Rc::new(Inner::build(bus, store));
         inner.connect();
         inner.refresh();
         Self(inner)
@@ -123,6 +128,20 @@ impl ControlPage {
             this.stop_live();
         }
         this.refresh();
+    }
+
+    #[cfg(test)]
+    pub fn strip_has_picture(&self) -> bool {
+        self.0.strip.has_picture()
+    }
+
+    /// Qué hay en marcha: secuencia, grabación y disparo.
+    pub fn activity(&self) -> (bool, bool, bool) {
+        (
+            self.0.sequences.is_running(),
+            self.0.recording.get().is_some(),
+            self.0.shooting.get().is_some(),
+        )
     }
 
     pub fn handle_event(&self, event: &Event) {
@@ -199,7 +218,7 @@ impl ControlPage {
 }
 
 impl Inner {
-    fn build() -> Self {
+    fn build(bus: Bus, store: Store) -> Self {
         let stage = Stage::new();
         stage.root.set_vexpand(true);
 
@@ -381,7 +400,22 @@ impl Inner {
         let root = adw::ToastOverlay::new();
         root.set_child(Some(&bin));
 
+        // Tras pulsarlos con el ratón, Espacio sigue disparando en vez de repetir el botón.
+        for button in [
+            live_button.upcast_ref::<gtk::Widget>(),
+            tether_button.upcast_ref(),
+            focus_button.upcast_ref(),
+            shutter.upcast_ref(),
+            record.upcast_ref(),
+            save.upcast_ref(),
+            sidebar_button.upcast_ref(),
+        ] {
+            button.set_focus_on_click(false);
+        }
+
         Self {
+            bus,
+            store,
             root,
             dock,
             cockpit,
@@ -458,12 +492,14 @@ impl Inner {
         });
         let weak = Rc::downgrade(self);
         self.strip.connect_download(move |files| {
-            let Some(this) = weak.upgrade() else { return };
-            match active_profile() {
-                Ok((_, options)) => this.send(Command::Download { files, options }),
-                Err(e) => this.toast(&format!("No se pudo leer el perfil de descarga: {e}")),
+            if let Some(this) = weak.upgrade() {
+                let options = None;
+                this.bus.send(Act::Download { files, options });
             }
         });
+        let bus = self.bus.clone();
+        self.strip
+            .connect_delete(move |ids| bus.send(Act::DeleteConfirmed(ids)));
         let weak = Rc::downgrade(self);
         self.strip.connect_error(move |message| {
             if let Some(this) = weak.upgrade() {
@@ -577,15 +613,11 @@ impl Inner {
         if self.tether.get() {
             self.send(Command::Tether(None));
         } else {
-            match active_profile() {
-                Ok((name, options)) => {
-                    self.toast(&format!(
-                        "Las fotos nuevas se descargarán con el perfil «{name}»"
-                    ));
-                    self.send(Command::Tether(Some(options)));
-                }
-                Err(e) => self.toast(&format!("No se pudo leer el perfil de descarga: {e}")),
-            }
+            let Profile { name, options } = self.store.settings().active().clone();
+            self.toast(&format!(
+                "Las fotos nuevas se descargarán con el perfil «{name}»"
+            ));
+            self.send(Command::Tether(Some(options)));
         }
         // El botón refleja lo que confirme la cámara, no el clic.
         self.refresh();
@@ -656,13 +688,7 @@ impl Inner {
         let Some(jpeg) = self.stage.view.last_jpeg() else {
             return;
         };
-        let folder = match active_profile() {
-            Ok((_, options)) => options.destination.join(SNAPSHOT_FOLDER),
-            Err(e) => {
-                self.toast(&format!("No se pudo leer el perfil de descarga: {e}"));
-                return;
-            }
-        };
+        let folder = self.store.options().destination.join(SNAPSHOT_FOLDER);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let saved = gio::spawn_blocking(move || write_frame(&folder, &jpeg)).await;
@@ -770,6 +796,13 @@ impl Inner {
             if modifiers.intersects(command) || typing(controller) {
                 return glib::Propagation::Proceed;
             }
+            if key == gdk::Key::space
+                && let Some(focus) = focused(controller)
+                && focus != *this.shutter.upcast_ref::<gtk::Widget>()
+                && takes_space(&focus)
+            {
+                return glib::Propagation::Proceed;
+            }
             this.on_key(key)
         });
         let weak = Rc::downgrade(self);
@@ -815,25 +848,45 @@ impl Inner {
     }
 }
 
+fn focused(controller: &gtk::EventControllerKey) -> Option<gtk::Widget> {
+    controller.widget()?.root()?.focus()
+}
+
+/// El control con el foco usa la barra espaciadora: al recorrerlos con Tab debe seguir haciéndolo.
+pub fn takes_space(focus: &gtk::Widget) -> bool {
+    [
+        gtk::Button::static_type(),
+        gtk::CheckButton::static_type(),
+        gtk::Switch::static_type(),
+        gtk::ListBoxRow::static_type(),
+        gtk::DropDown::static_type(),
+        gtk::Expander::static_type(),
+        adw::ToggleGroup::static_type(),
+        adw::InlineViewSwitcher::static_type(),
+    ]
+    .into_iter()
+    .any(|kind| focus.type_().is_a(kind) || focus.ancestor(kind).is_some())
+}
+
 /// Hay un campo de texto, una lista desplegada o un diálogo esperando el teclado.
 fn typing(controller: &gtk::EventControllerKey) -> bool {
-    let Some(focus) = controller
-        .widget()
-        .and_then(|w| w.root())
-        .and_then(|r| r.focus())
-    else {
+    let Some(root) = controller.widget().and_then(|w| w.root()) else {
+        return false;
+    };
+    // Con un diálogo delante nada de la página debe reaccionar, tenga o no el foco.
+    if root
+        .downcast_ref::<adw::ApplicationWindow>()
+        .is_some_and(|w| w.visible_dialog().is_some())
+    {
+        return true;
+    }
+    let Some(focus) = root.focus() else {
         return false;
     };
     focus.is::<gtk::Editable>()
         || focus.is::<gtk::TextView>()
         || focus.ancestor(gtk::Popover::static_type()).is_some()
         || focus.ancestor(adw::Dialog::static_type()).is_some()
-}
-
-fn active_profile() -> canondox_core::Result<(String, DownloadOptions)> {
-    let settings = Settings::load(&Settings::default_path()?)?;
-    let profile = settings.active();
-    Ok((profile.name.clone(), profile.options.clone()))
 }
 
 /// Nunca sobrescribe: dos guardados en el mismo milisegundo fallan en vez de pisarse.

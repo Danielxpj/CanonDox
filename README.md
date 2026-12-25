@@ -22,6 +22,7 @@ Está pensado para la **Canon EOS R10**. Otras EOS compatibles con libgphoto2 de
 - Rutas con plantillas y vista previa, y perfiles para guardar cada configuración.
 - Relee cada copia y compara su contenido; puede hacer una segunda copia de respaldo.
 - Recuerda lo ya descargado, y permite cancelar y reintentar.
+- Al borrar de la cámara, conserva las fotos cuya descarga pendiente falle o se cancele.
 - Opcional: borrar de la cámara solo lo verificado, y ejecutar un programa por cada foto.
 
 **Controlar la cámara**
@@ -72,7 +73,13 @@ Si algo falla:
   el explorador o usa `gio mount -s gphoto2`.
 - **No aparece.** Pulsa el disparador a medias por si se apagó sola, y prueba otro cable: muchos solo
   cargan.
-- **Bulb o video no funcionan.** Pon el dial de la cámara en el modo correspondiente.
+- **Bulb o video no funcionan.** Pon el dial de la cámara en el modo correspondiente. Bulb necesita
+  el dial en B, o en M si la cámara permite elegirlo desde el PC; en otro caso no se inicia.
+- **CanonDox tarda en cerrarse.** Está esperando a que termine una exposición: si se corta la
+  conexión a medias, la cámara puede quedar bloqueada. En la terminal, un segundo Ctrl+C no espera.
+
+Al conectar, CanonDox elige la tarjeta como destino de las fotos. libgphoto2 las dejaría en la
+memoria del PC, incluidas las que haces con el botón de la cámara.
 
 ## Instalar
 
@@ -180,7 +187,8 @@ La plantilla predeterminada es `{year}/{date}/{name}.{ext}`. Prueba la tuya sin 
 
 ## Dónde guarda las cosas
 
-- `~/.config/canondox/`: perfiles, preferencias y preajustes de cámara.
+- `~/.config/canondox/`: perfiles, preferencias y preajustes de cámara. La interfaz con `--demo`
+  guarda sus perfiles y preferencias aparte, en `demo/`.
 - `~/.local/share/canondox/history.db`: historial de descargas.
 - `~/.cache/canondox/`: miniaturas; puedes borrarlas cuando quieras.
 
@@ -199,6 +207,8 @@ La plantilla predeterminada es `{year}/{date}/{name}.{ext}`. Prueba la tuya sin 
   que lleva dentro.
 - En una pareja RAW+JPEG, `{counter}` asigna un número distinto a cada archivo.
 - Con intervalos muy cortos, las descargas de un timelapse esperan a que termine.
+- El apilado de enfoque dispara sin autofoco para no deshacer cada paso. Si la cámara no lo permite
+  por USB, avisa: cada foto puede volver a enfocar.
 - El apilado de enfoque no devuelve el objetivo a su posición inicial.
 - Funciona solo en Linux.
 
@@ -219,6 +229,13 @@ cargo run -p canondox-gui -- --demo
 
 Las pruebas no necesitan cámara. Con `CANONDOX_VUSB_DIR` apuntando a una libgphoto2 compilada con
 `--enable-vusb`, prueban además una cámara PTP virtual.
+
+La prueba de la ventana completa necesita un servidor gráfico y no se ejecuta por defecto:
+
+```sh
+gtk4-broadwayd :9 &
+GDK_BACKEND=broadway BROADWAY_DISPLAY=:9 cargo test -p canondox-gui -- --ignored la_ventana
+```
 
 ## Licencia
 

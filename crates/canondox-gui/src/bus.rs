@@ -1,6 +1,6 @@
 //! Acciones que las páginas piden a la ventana, sin conocerse entre sí.
 use crate::item::PhotoItem;
-use canondox_core::{FileEntry, download::DownloadOptions, session::Command};
+use canondox_core::{FileEntry, FileId, download::DownloadOptions, session::Command};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 pub enum Act {
@@ -17,6 +17,8 @@ pub enum Act {
     DownloadTo(Vec<FileEntry>),
     /// Pide confirmación y elimina de la cámara.
     Delete(Vec<PhotoItem>),
+    /// Elimina de la cámara lo ya confirmado, después de las descargas pedidas antes.
+    DeleteConfirmed(Vec<FileId>),
     /// Trae el original a la caché para verlo en grande.
     FetchOriginal(FileEntry),
     SelectionChanged,

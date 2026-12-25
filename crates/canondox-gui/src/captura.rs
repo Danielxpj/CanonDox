@@ -121,6 +121,9 @@ impl Camera {
         self.page("control");
         self.shot("08-control").await;
         inner.bus.send(Act::Send(Command::LiveView(true)));
+        for _ in 0..2 {
+            inner.bus.send(Act::Send(Command::Capture));
+        }
         wait(1500).await;
         self.shot("08-en-vivo").await;
         if let Some(panels) = stack_with(inner.window.upcast_ref(), "sequences") {
@@ -173,10 +176,15 @@ impl Camera {
                 "45-conectando",
                 Situation::Connecting("Canon EOS R10".into()),
             ),
+            ("46-cerrando", Situation::Closing),
         ] {
             self.window.show_situation(&situation);
             self.shot(name).await;
         }
+        inner.window.set_default_size(400, 760);
+        wait(2500).await;
+        self.window.show_situation(&Situation::NoCamera);
+        self.shot("47-sin-camara-estrecha").await;
     }
 }
 

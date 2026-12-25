@@ -127,3 +127,51 @@ fn el_destino_predeterminado_es_absoluto() {
     let destination = canondox_core::download::DownloadOptions::default().destination;
     assert!(destination.is_absolute(), "{}", destination.display());
 }
+
+#[test]
+fn combina_lo_que_escribio_otro_programa() {
+    let profile = |name: &str, session: &str| Profile {
+        name: name.into(),
+        options: DownloadOptions {
+            session: session.into(),
+            ..Default::default()
+        },
+    };
+    let base = Settings {
+        active_profile: "A".into(),
+        profiles: vec![profile("A", ""), profile("B", ""), profile("C", "")],
+        ..Default::default()
+    };
+    // Aquí: A cambia, C se borra, D es nuevo. En el disco: B cambia, E es nuevo, otra opción cambia.
+    let mine = Settings {
+        profiles: vec![profile("A", "mía"), profile("B", ""), profile("D", "")],
+        thumbnail_size: 300,
+        ..base.clone()
+    };
+    let disk = Settings {
+        profiles: vec![
+            profile("A", ""),
+            profile("B", "suya"),
+            profile("C", ""),
+            profile("E", ""),
+        ],
+        connect_on_start: false,
+        ..base.clone()
+    };
+    let merged = Settings::merged(&base, &mine, disk.clone());
+    assert_eq!(
+        merged.profiles,
+        [
+            profile("A", "mía"),
+            profile("B", "suya"),
+            profile("E", ""),
+            profile("D", "")
+        ]
+    );
+    assert_eq!(
+        (merged.thumbnail_size, merged.connect_on_start),
+        (300, false)
+    );
+    assert_eq!(Settings::merged(&base, &base, disk.clone()), disk);
+    assert_eq!(Settings::merged(&base, &mine, base.clone()), mine);
+}

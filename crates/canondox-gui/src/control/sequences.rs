@@ -78,6 +78,48 @@ struct Bulb {
     minutes: adw::SpinRow,
     seconds: adw::SpinRow,
     mode: adw::ActionRow,
+    choose: gtk::Button,
+}
+
+/// Si la cámara puede hacer una exposición larga, según sus ajustes.
+#[derive(Debug, PartialEq)]
+enum BulbState {
+    /// Ya está en Bulb, o no hay forma de saberlo.
+    Ready,
+    /// Está en otra velocidad, pero se puede elegir Bulb: (clave, valor).
+    Selectable(String, String),
+    /// Hay que mover el dial.
+    Unavailable,
+}
+
+fn bulb_state(tree: Option<&ConfigNode>) -> BulbState {
+    let Some(tree) = tree else {
+        return BulbState::Ready;
+    };
+    let choice = |node: Option<&ConfigNode>| match &node?.kind {
+        ConfigKind::Choice { value, choices } => Some((value.clone(), choices.clone())),
+        ConfigKind::Text { value } => Some((value.clone(), Vec::new())),
+        _ => None,
+    };
+    let shutter = find_dial(tree, Dial::Shutter);
+    let speed = choice(shutter);
+    let mode = choice(tree.find("autoexposuremode"));
+    if speed.is_none() && mode.is_none()
+        || [&speed, &mode]
+            .into_iter()
+            .flatten()
+            .any(|(v, _)| math::is_bulb(v))
+    {
+        return BulbState::Ready;
+    }
+    let option = shutter
+        .filter(|n| !n.read_only)
+        .zip(speed)
+        .and_then(|(node, (_, choices))| {
+            let bulb = choices.into_iter().find(|c| math::is_bulb(c))?;
+            Some(BulbState::Selectable(node.name.clone(), bulb))
+        });
+    option.unwrap_or(BulbState::Unavailable)
 }
 
 struct Progress {
@@ -254,15 +296,10 @@ impl SequencePanel {
                 }
             });
         }
-        let to_bulb = gtk::Button::builder()
-            .label("Cambiar a Bulb")
-            .valign(gtk::Align::Center)
-            .build();
-        self.bulb.mode.add_suffix(&to_bulb);
         let weak = Rc::downgrade(self);
-        to_bulb.connect_clicked(move |_| {
+        self.bulb.choose.connect_clicked(move |_| {
             if let Some(panel) = weak.upgrade()
-                && let Some((key, _, Some(value))) = panel.shutter()
+                && let BulbState::Selectable(key, value) = bulb_state(panel.tree.borrow().as_ref())
                 && let Some(write) = panel.on_write.borrow().as_ref()
             {
                 write(&key, &value);
@@ -308,10 +345,17 @@ impl SequencePanel {
         self.tree.replace(Some(tree.clone()));
         self.refresh_bracket();
         self.refresh_interval();
-        let bulb = self.shutter();
-        self.bulb.mode.set_visible(
-            bulb.is_some_and(|(_, current, option)| option.is_some() && !math::is_bulb(&current)),
-        );
+        let bulb = bulb_state(Some(tree));
+        self.bulb.mode.set_visible(bulb != BulbState::Ready);
+        self.bulb
+            .mode
+            .set_subtitle(if bulb == BulbState::Unavailable {
+                "Pon el dial en B, o en M para elegirlo desde aquí"
+            } else {
+                "Se cambiará al iniciar"
+            });
+        self.bulb.choose.set_visible(bulb != BulbState::Unavailable);
+        self.refresh_start();
     }
 
     pub fn on_progress(&self, done: u32, total: Option<u32>) {
@@ -465,7 +509,8 @@ impl SequencePanel {
             }),
             _ => {
                 let exposure = self.bulb.exposure();
-                (!exposure.is_zero()).then_some(Sequence::Bulb { exposure })
+                let possible = bulb_state(self.tree.borrow().as_ref()) != BulbState::Unavailable;
+                (possible && !exposure.is_zero()).then_some(Sequence::Bulb { exposure })
             }
         }
     }
@@ -473,17 +518,6 @@ impl SequencePanel {
     fn refresh_start(&self) {
         self.start
             .set_sensitive(self.session.borrow().is_some() && self.sequence().is_some());
-    }
-
-    /// Clave del obturador, valor actual y nombre de la opción Bulb si existe.
-    fn shutter(&self) -> Option<(String, String, Option<String>)> {
-        let tree = self.tree.borrow();
-        let node = find_dial(tree.as_ref()?, Dial::Shutter)?;
-        let ConfigKind::Choice { value, choices } = &node.kind else {
-            return None;
-        };
-        let bulb = choices.iter().find(|c| math::is_bulb(c)).cloned();
-        Some((node.name.clone(), value.clone(), bulb))
     }
 
     fn refresh_interval(&self) {
@@ -522,9 +556,12 @@ impl SequencePanel {
                 )
             });
         }
-        let exposure = self
-            .shutter()
-            .and_then(|(_, value, _)| math::seconds(&value));
+        let exposure = self.tree.borrow().as_ref().and_then(|tree| {
+            match &find_dial(tree, Dial::Shutter)?.kind {
+                ConfigKind::Choice { value, .. } => math::seconds(value),
+                _ => None,
+            }
+        });
         let too_fast = exposure.is_some_and(|e| e >= interval.as_secs_f64());
         form.warning.set_visible(too_fast);
         self.refresh_start();
@@ -892,14 +929,20 @@ impl Stack {
 
 impl Bulb {
     fn new() -> Self {
+        let choose = gtk::Button::builder()
+            .label("Cambiar a Bulb")
+            .valign(gtk::Align::Center)
+            .build();
+        let mode = adw::ActionRow::builder()
+            .title("La cámara no está en Bulb")
+            .visible(false)
+            .build();
+        mode.add_suffix(&choose);
         Self {
             minutes: spin("Minutos", "", (0.0, 600.0, 1.0), 0.0, 0),
             seconds: spin("Segundos", "", (0.0, 59.0, 1.0), 30.0, 0),
-            mode: adw::ActionRow::builder()
-                .title("La cámara no está en Bulb")
-                .subtitle("Usa el modo M o B")
-                .visible(false)
-                .build(),
+            mode,
+            choose,
         }
     }
 
@@ -955,5 +998,52 @@ impl Progress {
         self.bar.set_margin_end(24);
         self.cancel.set_margin_bottom(24);
         form
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(speed: Option<(&str, &[&str])>, mode: Option<&str>) -> ConfigNode {
+        let node = |name: &str, kind| ConfigNode {
+            name: name.into(),
+            label: name.into(),
+            read_only: false,
+            kind,
+        };
+        let mut children = Vec::new();
+        if let Some((value, choices)) = speed {
+            children.push(node(
+                "shutterspeed",
+                ConfigKind::Choice {
+                    value: value.into(),
+                    choices: choices.iter().map(|c| c.to_string()).collect(),
+                },
+            ));
+        }
+        if let Some(mode) = mode {
+            let value = mode.to_owned();
+            children.push(node("autoexposuremode", ConfigKind::Text { value }));
+        }
+        node("main", ConfigKind::Section { children })
+    }
+
+    #[test]
+    fn bulb_is_offered_only_when_possible() {
+        let state = |speed, mode| bulb_state(Some(&tree(speed, mode)));
+        assert_eq!(bulb_state(None), BulbState::Ready);
+        assert_eq!(state(None, None), BulbState::Ready);
+        assert_eq!(state(Some(("bulb", &["30"])), None), BulbState::Ready);
+        assert_eq!(state(Some(("30", &["30"])), Some("Bulb")), BulbState::Ready);
+        assert_eq!(
+            state(Some(("30", &["bulb", "30"])), Some("Manual")),
+            BulbState::Selectable("shutterspeed".into(), "bulb".into())
+        );
+        assert_eq!(
+            state(Some(("30", &["30", "15"])), Some("Av")),
+            BulbState::Unavailable
+        );
+        assert_eq!(state(None, Some("Av")), BulbState::Unavailable);
     }
 }

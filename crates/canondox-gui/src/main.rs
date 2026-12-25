@@ -21,11 +21,13 @@ mod thumbs;
 mod tile;
 mod viewer;
 mod window;
+#[cfg(test)]
+mod window_test;
 mod zoom;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 pub const APP_ID: &str = "dev.canondox.CanonDox";
 
@@ -64,7 +66,8 @@ fn main() -> glib::ExitCode {
     );
     app.connect_startup(|_| load_resources());
 
-    let open: RefCell<Option<window::Window>> = RefCell::default();
+    let open: Rc<RefCell<Option<window::Window>>> = Rc::default();
+    close_on_signals(&app, open.clone());
     app.connect_activate(move |app| {
         let mut open = open.borrow_mut();
         if let Some(window) = &*open {
@@ -79,6 +82,34 @@ fn main() -> glib::ExitCode {
         *open = Some(window);
     });
     app.run()
+}
+
+/// Un SIGINT, SIGTERM o SIGHUP (Ctrl+C, cierre de sesión) cierra la cámara antes de salir: si el
+/// proceso muere sin más, puede quedar bloqueada, grabando o con el obturador abierto. El segundo
+/// no espera.
+fn close_on_signals(app: &adw::Application, open: Rc<RefCell<Option<window::Window>>>) {
+    let (tx, rx) = async_channel::bounded(1);
+    let handler = move || {
+        if tx.try_send(()).is_err() {
+            std::process::exit(130);
+        }
+    };
+    if let Err(e) = ctrlc::set_handler(handler) {
+        tracing::warn!("no se atenderán las señales de cierre: {e}");
+        return;
+    }
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        // Solo se lee una vez: con el canal lleno o cerrado, la siguiente señal fuerza la salida.
+        if rx.recv().await.is_ok() {
+            drop(rx);
+            let window = open.borrow().clone();
+            match window {
+                Some(window) => window.begin_close(),
+                None => app.quit(),
+            }
+        }
+    });
 }
 
 fn load_resources() {

@@ -6,10 +6,11 @@ use crate::{
     config_page::ConfigPage,
     connection::{Detection, Detector, device_node},
     control::ControlPage,
-    dialogs,
+    dialogs::{self, Busy},
     downloads::{Downloads, choose_folder},
     fmt,
     gallery::{Gallery, display_path},
+    item::PhotoItem,
     prefs,
     store::Store,
     thumbs::Thumbs,
@@ -33,7 +34,8 @@ use std::{
 /// Una conexión que dura menos que esto cuenta como fallida para no reconectar sin fin.
 const STABLE: Duration = Duration::from_secs(10);
 const MAX_RETRIES: u32 = 2;
-const CLOSE_LIMIT: Duration = Duration::from_secs(4);
+/// Cuánto se espera sin ventana a que la cámara se cierre antes de explicar la demora.
+const CLOSE_PATIENCE: Duration = Duration::from_secs(4);
 
 /// Lo que muestra la ventana cuando no hay cámara abierta.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +47,8 @@ pub enum Situation {
     Available(Vec<CameraDescriptor>),
     Connecting(String),
     Lost(String),
+    /// Se pidió salir y la cámara todavía no ha terminado.
+    Closing,
 }
 
 pub struct Inner {
@@ -67,7 +71,7 @@ pub struct Inner {
     pub gallery: Gallery,
     pub downloads: Downloads,
     viewer: Viewer,
-    control: ControlPage,
+    pub control: ControlPage,
     config: ConfigPage,
 
     pub bus: Bus,
@@ -88,6 +92,10 @@ pub struct Inner {
     missing_since: Cell<Option<Instant>>,
     inhibit: Cell<u32>,
     closing: Cell<bool>,
+    /// Subidas y borrados pedidos que aún no terminan, y fotos por bajar de la descarga automática.
+    uploads: Cell<usize>,
+    deletes: Cell<usize>,
+    automatic: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -99,7 +107,7 @@ fn preview_dir() -> PathBuf {
 
 impl Window {
     pub fn new(app: &adw::Application, demo: bool) -> Self {
-        let (store, warning) = Store::load();
+        let (store, warning) = Store::load(demo);
         let ui = store.ui();
         prefs::apply_theme(&ui.theme);
         // Restos de un cierre brusco mientras se veía una foto.
@@ -109,7 +117,7 @@ impl Window {
         let gallery = Gallery::new(bus.clone(), store.clone(), thumbs.clone());
         let downloads = Downloads::new(bus.clone(), store.clone());
         let viewer = Viewer::new(bus.clone(), thumbs.clone(), gallery.model());
-        let control = ControlPage::new();
+        let control = ControlPage::new(bus.clone(), store.clone());
         let config = ConfigPage::new();
 
         let pages = adw::ViewStack::new();
@@ -146,13 +154,16 @@ impl Window {
             .transition_type(gtk::StackTransitionType::Crossfade)
             .build();
         root.add_named(&status, Some("estado"));
-        root.add_named(&pages, Some("paginas"));
 
         let switcher = adw::ViewSwitcher::builder()
             .stack(&pages)
             .policy(adw::ViewSwitcherPolicy::Wide)
             .build();
+        // Va con las páginas: sin cámara no hay ninguna entre la que elegir.
         let switcher_bar = adw::ViewSwitcherBar::builder().stack(&pages).build();
+        let paged = adw::ToolbarView::builder().content(&pages).build();
+        paged.add_bottom_bar(&switcher_bar);
+        root.add_named(&paged, Some("paginas"));
         let camera = CameraMenu::new();
         let header = adw::HeaderBar::builder().build();
         header.pack_start(camera.widget());
@@ -202,7 +213,6 @@ impl Window {
         let view = adw::ToolbarView::builder().content(&root).build();
         view.add_top_bar(&header);
         view.add_top_bar(&activity);
-        view.add_bottom_bar(&switcher_bar);
         let nav = adw::NavigationView::new();
         nav.add(
             &adw::NavigationPage::builder()
@@ -299,6 +309,9 @@ impl Window {
             missing_since: Cell::new(None),
             inhibit: Cell::new(0),
             closing: Cell::new(false),
+            uploads: Cell::new(0),
+            deletes: Cell::new(0),
+            automatic: Cell::new(0),
         }));
         this.setup_actions();
         this.setup_bus();
@@ -450,6 +463,9 @@ impl Window {
         let Some(session) = inner.session.borrow().clone() else {
             return;
         };
+        if inner.closing.get() {
+            return;
+        }
         inner.failures.set(0);
         inner.busy_tries.set(0);
         let some = Some(session.clone());
@@ -467,10 +483,11 @@ impl Window {
         session.send(Command::ListFiles);
     }
 
-    fn session_ended(&self, reason: Option<String>) {
+    pub fn session_ended(&self, reason: Option<String>) {
         let inner = &self.0;
         inner.generation.set(inner.generation.get() + 1);
         let lasted = inner.opened.take().map(|t| t.elapsed());
+        inner.downloads.queue().session_lost(reason.as_deref());
         self.release_session();
         if inner.closing.get() {
             self.finish_close();
@@ -525,6 +542,9 @@ impl Window {
         inner.thumbs.set_session(None);
         inner.camera.hide();
         inner.activity.set_reveal_child(false);
+        inner.uploads.set(0);
+        inner.deletes.set(0);
+        inner.automatic.set(0);
         self.enable_connected_actions(false);
     }
 
@@ -703,6 +723,16 @@ impl Window {
                 }
                 inner.status_extra.append(&rows);
             }
+            Situation::Closing => {
+                set(
+                    "camera-photo-symbolic",
+                    "Cerrando la cámara",
+                    "Está terminando lo que hacía. Si sales sin esperar puede quedar bloqueada hasta \
+                     que la apagues.",
+                );
+                spin();
+                button("Salir sin esperar", false, Window::finish_close);
+            }
             Situation::Lost(reason) => {
                 set(
                     "network-offline-symbolic",
@@ -716,7 +746,7 @@ impl Window {
 
     // --- Sucesos ---
 
-    fn dispatch(&self, event: &Event) {
+    pub fn dispatch(&self, event: &Event) {
         let inner = &self.0;
         let queue = inner.downloads.queue();
         if queue.is_preview_event(event) {
@@ -736,13 +766,34 @@ impl Window {
             Event::Storages(list) => inner.camera.set_storages(list),
             Event::Thumbnail { id, data } => {
                 inner.thumbs.received(id, data);
+                inner.control.handle_event(event);
                 return;
             }
             Event::ThumbnailFailed(id) => {
                 inner.thumbs.failed(id);
+                inner.control.handle_event(event);
                 return;
             }
             Event::UploadProgress { done, total } => self.upload_progress(*done, *total),
+            Event::UploadFinished {
+                total, cancelled, ..
+            } => {
+                let left = inner.uploads.get().saturating_sub(1);
+                inner.uploads.set(left);
+                if left == 0 {
+                    inner.activity.set_reveal_child(false);
+                }
+                if !cancelled {
+                    self.toast(&format!("Subida terminada: {}", fmt::files(*total)), None);
+                }
+            }
+            Event::DeleteFinished { .. } => {
+                inner.deletes.set(inner.deletes.get().saturating_sub(1));
+            }
+            Event::TetherQueue(left) => {
+                inner.automatic.set(*left);
+                self.queue_changed();
+            }
             Event::Notice(text) => self.toast(text, None),
             Event::Failed { action, message } => match action.as_str() {
                 "Leer datos EXIF" => inner.viewer.exif_failed(),
@@ -771,16 +822,13 @@ impl Window {
 
     fn upload_progress(&self, done: usize, total: usize) {
         let inner = &self.0;
-        inner.activity.set_reveal_child(done < total);
+        inner.activity.set_reveal_child(true);
         inner
             .activity_label
             .set_label(&format!("Subiendo {} de {}", (done + 1).min(total), total));
         inner
             .activity_bar
             .set_fraction(done as f64 / total.max(1) as f64);
-        if done == total && total > 0 {
-            self.toast(&format!("Subida terminada: {}", fmt::files(total)), None);
-        }
     }
 
     // --- Acciones ---
@@ -800,7 +848,15 @@ impl Window {
             Act::Send(command) => {
                 let session = inner.session.borrow().clone();
                 match session {
-                    Some(session) => session.send(command),
+                    Some(session) => {
+                        // La sesión responde a cada una con su suceso final.
+                        match &command {
+                            Command::Upload { .. } => inner.uploads.set(inner.uploads.get() + 1),
+                            Command::Delete(_) => inner.deletes.set(inner.deletes.get() + 1),
+                            _ => {}
+                        }
+                        session.send(command);
+                    }
                     None => self.toast("La cámara no está conectada", None),
                 }
             }
@@ -842,19 +898,14 @@ impl Window {
                 );
             }
             Act::Delete(items) => {
-                let bytes = items.iter().map(|i| i.entry().size).sum();
-                let missing = items.iter().filter(|i| !i.downloaded()).count();
-                let (heading, body) = dialogs::delete_text(items.len(), bytes, missing);
-                let ids: Vec<_> = items.iter().map(|i| i.id().clone()).collect();
-                let bus = inner.bus.clone();
-                dialogs::confirm_destructive(
-                    &inner.window,
-                    &heading,
-                    &body,
-                    "Eliminar",
-                    move || bus.send(Act::Send(Command::Delete(ids))),
-                );
+                let this = self.clone();
+                glib::spawn_future_local(async move {
+                    // El texto promete copias: hay que mirar que sigan ahí.
+                    this.0.gallery.confirm_copies(&items).await;
+                    this.confirm_delete(&items);
+                });
             }
+            Act::DeleteConfirmed(ids) => inner.downloads.queue().delete(ids),
             Act::FetchOriginal(entry) => {
                 inner.downloads.queue().fetch_preview(entry, preview_dir());
             }
@@ -870,6 +921,36 @@ impl Window {
             Act::ShowPage(name) => inner.pages.set_visible_child_name(name),
             Act::OpenPath(path) => self.open_path(&path),
             Act::RevealPath(path) => self.reveal_path(&path),
+        }
+    }
+
+    fn confirm_delete(&self, items: &[PhotoItem]) {
+        let inner = &self.0;
+        let bytes = items.iter().map(|i| i.entry().size).sum();
+        let queue = inner.downloads.queue();
+        let (waiting, missing): (Vec<_>, Vec<_>) = items
+            .iter()
+            .filter(|i| !i.downloaded())
+            .partition(|i| queue.awaits(i.id()));
+        let (heading, body) =
+            dialogs::delete_text(items.len(), bytes, missing.len(), waiting.len());
+        let ids: Vec<_> = items.iter().map(|i| i.id().clone()).collect();
+        let bus = inner.bus.clone();
+        dialogs::confirm_destructive(&inner.window, &heading, &body, "Eliminar", move || {
+            bus.send(Act::DeleteConfirmed(ids));
+        });
+    }
+
+    pub fn busy(&self) -> Busy {
+        let inner = &self.0;
+        let (sequence, recording, shooting) = inner.control.activity();
+        Busy {
+            downloads: inner.downloads.queue().remaining() + inner.automatic.get(),
+            sequence,
+            recording,
+            shooting,
+            uploading: inner.uploads.get() > 0,
+            deleting: inner.deletes.get() > 0,
         }
     }
 
@@ -951,14 +1032,15 @@ impl Window {
             w.act(Act::Send(Command::ListFiles));
         });
         add("reloj", |w| w.act(Act::Send(Command::SyncClock)));
-        add("cancelar", |w| w.act(Act::Send(Command::Cancel)));
+        // Está en la barra de actividad, que solo muestra subidas.
+        add("cancelar", |w| w.act(Act::Send(Command::CancelUpload)));
         add("desconectar", |w| {
-            if w.0.downloads.queue().busy() {
+            if let Some(text) = dialogs::busy_text(&w.busy()) {
                 let this = w.clone();
                 dialogs::confirm_destructive(
                     &w.0.window,
-                    "¿Desconectar con descargas en curso?",
-                    "Lo que falta quedará sin descargar. Podrás reintentarlo al reconectar.",
+                    "¿Desconectar la cámara?",
+                    &text,
                     "Desconectar",
                     move || this.act(Act::Send(Command::Close)),
                 );
@@ -1037,13 +1119,14 @@ impl Window {
             .set_badge_number(u32::try_from(queue.remaining()).unwrap_or(u32::MAX));
         // Suspender a mitad de una copia cortaría el USB.
         let cookie = inner.inhibit.get();
-        if queue.busy() && cookie == 0 {
+        let busy = queue.busy() || inner.automatic.get() > 0;
+        if busy && cookie == 0 {
             inner.inhibit.set(inner.app.inhibit(
                 Some(&inner.window),
                 gtk::ApplicationInhibitFlags::SUSPEND | gtk::ApplicationInhibitFlags::LOGOUT,
                 Some("Descargando fotos de la cámara"),
             ));
-        } else if !queue.busy() && cookie != 0 {
+        } else if !busy && cookie != 0 {
             inner.app.uninhibit(cookie);
             inner.inhibit.set(0);
         }
@@ -1142,6 +1225,15 @@ impl Window {
             }
         });
         let weak = Rc::downgrade(&self.0);
+        self.0.window.connect_is_active_notify(move |window| {
+            if let Some(inner) = weak.upgrade()
+                && window.is_active()
+                && inner.session.borrow().is_some()
+            {
+                inner.gallery.recheck();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
         self.0.window.connect_close_request(move |_| {
             let Some(inner) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -1155,12 +1247,12 @@ impl Window {
         if inner.closing.get() {
             return glib::Propagation::Stop;
         }
-        if inner.downloads.queue().busy() {
+        if let Some(text) = dialogs::busy_text(&self.busy()) {
             let this = self.clone();
             dialogs::confirm_destructive(
                 &inner.window,
-                "¿Salir con descargas en curso?",
-                "Lo que falta quedará sin descargar. Los archivos ya guardados se conservan.",
+                "¿Salir de CanonDox?",
+                &text,
                 "Salir",
                 move || this.begin_close(),
             );
@@ -1170,10 +1262,15 @@ impl Window {
         glib::Propagation::Stop
     }
 
-    /// Cierra la cámara como corresponde antes de salir: si no, puede quedar bloqueada.
+    /// Cierra la cámara como corresponde antes de salir: si no, puede quedar bloqueada. No hay un
+    /// plazo, porque una exposición larga no se puede interrumpir; a la vista queda la opción de
+    /// salir sin esperar.
     pub fn begin_close(&self) {
         let inner = &self.0;
-        inner.closing.set(true);
+        if inner.closing.replace(true) {
+            return;
+        }
+        let busy = dialogs::busy_text(&self.busy()).is_some();
         let (width, height) = inner.window.default_size();
         let maximized = inner.window.is_maximized();
         inner.store.update_ui(|u| {
@@ -1187,14 +1284,29 @@ impl Window {
             self.finish_close();
             return;
         };
-        inner.window.set_visible(false);
         session.send(Command::Close);
+        if busy {
+            self.explain_closing();
+            return;
+        }
+        inner.window.set_visible(false);
         let weak = Rc::downgrade(inner);
-        glib::timeout_add_local_once(CLOSE_LIMIT, move || {
+        glib::timeout_add_local_once(CLOSE_PATIENCE, move || {
             if let Some(inner) = weak.upgrade() {
-                Window(inner).finish_close();
+                Window(inner).explain_closing();
             }
         });
+    }
+
+    fn explain_closing(&self) {
+        let inner = &self.0;
+        if let Some(dialog) = inner.window.visible_dialog() {
+            dialog.force_close();
+        }
+        inner.nav.pop_to_tag("inicio");
+        inner.control.set_active(false);
+        self.show_situation(&Situation::Closing);
+        inner.window.present();
     }
 
     fn finish_close(&self) {

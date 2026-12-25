@@ -133,6 +133,38 @@ impl Settings {
         Ok(())
     }
 
+    /// Lo que hay que guardar cuando otro programa pudo escribir `disk` mientras tanto: de `mine` se
+    /// toma solo lo que cambió desde `base`, la última versión que se conocía.
+    pub fn merged(base: &Self, mine: &Self, disk: Self) -> Self {
+        if disk == *base {
+            return mine.clone();
+        }
+        let mut merged = disk;
+        if mine.active_profile != base.active_profile {
+            merged.active_profile = mine.active_profile.clone();
+        }
+        if mine.connect_on_start != base.connect_on_start {
+            merged.connect_on_start = mine.connect_on_start;
+        }
+        if mine.thumbnail_size != base.thumbnail_size {
+            merged.thumbnail_size = mine.thumbnail_size;
+        }
+        let find = |list: &[Profile], name: &str| list.iter().position(|p| p.name == name);
+        merged.profiles.retain(|p| {
+            find(&base.profiles, &p.name).is_none() || find(&mine.profiles, &p.name).is_some()
+        });
+        for profile in &mine.profiles {
+            if base.profiles.contains(profile) {
+                continue;
+            }
+            match find(&merged.profiles, &profile.name) {
+                Some(at) => merged.profiles[at] = profile.clone(),
+                None => merged.profiles.push(profile.clone()),
+            }
+        }
+        merged.normalized()
+    }
+
     pub fn active(&self) -> &Profile {
         static FALLBACK: LazyLock<Profile> = LazyLock::new(default_profile);
         self.profiles

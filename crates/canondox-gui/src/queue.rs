@@ -130,6 +130,28 @@ struct Batched {
     files: Vec<FileEntry>,
     options: DownloadOptions,
     custom: bool,
+    /// Archivos por eliminar de la cámara que esperan a este lote.
+    deletes: Vec<FileId>,
+}
+
+/// Reparte lo que hay que eliminar: lo que espera una descarga se va con el último lote que lo
+/// incluye. Devuelve lo que se puede eliminar ya.
+fn defer_deletes(pending: &mut VecDeque<Batched>, ids: Vec<FileId>) -> Vec<FileId> {
+    ids.into_iter()
+        .filter_map(|id| {
+            let last = pending
+                .iter_mut()
+                .rev()
+                .find(|batch| batch.files.iter().any(|f| f.id == id));
+            match last {
+                Some(batch) => {
+                    batch.deletes.push(id);
+                    None
+                }
+                None => Some(id),
+            }
+        })
+        .collect()
 }
 
 type JobDone = Rc<dyn Fn(&DownloadSummary, &DownloadOptions)>;
@@ -395,6 +417,7 @@ impl Queue {
     fn push(&self, files: Vec<FileEntry>, options: Option<DownloadOptions>) {
         self.0.pending.borrow_mut().push_back(Batched {
             files,
+            deletes: Vec::new(),
             custom: options.is_some(),
             options: options.unwrap_or_else(|| self.0.store.options()),
         });
@@ -427,19 +450,20 @@ impl Queue {
             return;
         }
         let next = inner.pending.borrow_mut().pop_front();
-        let (files, options, preview) = match next {
+        let (files, options, deletes, preview) = match next {
             Some(Batched {
                 files,
                 options,
                 custom,
+                deletes,
             }) => {
                 inner.speed.replace(Speed::default());
                 inner.bytes.set((0, files.iter().map(|f| f.size).sum()));
                 inner.last_options.replace(Some((options.clone(), custom)));
-                (files, options, false)
+                (files, options, deletes, false)
             }
             None => match inner.pending_preview.take() {
-                Some((entry, options)) => (vec![entry], options, true),
+                Some((entry, options)) => (vec![entry], options, Vec::new(), true),
                 None => return,
             },
         };
@@ -456,7 +480,30 @@ impl Queue {
         inner
             .bus
             .send(Act::Send(Command::Download { files, options }));
+        // La sesión conserva en la cámara lo que no llegue a descargarse.
+        if !deletes.is_empty() {
+            inner.bus.send(Act::Send(Command::Delete(deletes)));
+        }
         self.refresh();
+    }
+
+    /// Elimina de la cámara; lo que esté en espera de descargarse, solo después de eso.
+    pub fn delete(&self, ids: Vec<FileId>) {
+        let now = defer_deletes(&mut self.0.pending.borrow_mut(), ids);
+        if !now.is_empty() {
+            self.0.bus.send(Act::Send(Command::Delete(now)));
+        }
+    }
+
+    /// Está por descargarse, en curso o en espera.
+    pub fn awaits(&self, id: &FileId) -> bool {
+        let has = |files: &[FileEntry]| files.iter().any(|f| f.id == *id);
+        self.0
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|job| !job.preview && has(&job.files))
+            || self.0.pending.borrow().iter().any(|b| has(&b.files))
     }
 
     pub fn cancel(&self) {
@@ -568,9 +615,10 @@ impl Queue {
             Event::DownloadFinished(summary) => {
                 let batch = inner.batch.replace(Batch::None);
                 let ours = match batch {
+                    _ if summary.automatic => false,
                     Batch::Ours => true,
                     Batch::Foreign => false,
-                    // Rechazado antes de comenzar: los lotes automáticos se validan al activarlos.
+                    // Rechazado antes de comenzar.
                     Batch::None => true,
                     Batch::Started(n) => inner
                         .active
@@ -585,19 +633,23 @@ impl Queue {
             Event::Failed { action, message } if action == "Descargar" => {
                 inner.error.replace(Some(message.clone()));
             }
-            Event::Closed { reason } => {
-                let message = reason.as_deref().unwrap_or("se cerró la conexión");
-                self.settle_unfinished(|| Status::Failed(message.to_owned()));
-                inner.pending.borrow_mut().clear();
-                inner.pending_preview.take();
-                let job = inner.active.take();
-                if let Some(job) = job.filter(|j| j.preview) {
-                    self.preview_done(&job);
-                }
-                inner.batch.set(Batch::None);
-            }
             _ => return,
         }
+        self.refresh();
+    }
+
+    /// La sesión terminó, con o sin aviso: nada de lo pendiente va a llegar.
+    pub fn session_lost(&self, reason: Option<&str>) {
+        let inner = &self.0;
+        let message = reason.unwrap_or("se cerró la conexión");
+        self.settle_unfinished(|| Status::Failed(message.to_owned()));
+        inner.pending.borrow_mut().clear();
+        inner.pending_preview.take();
+        let job = inner.active.take();
+        if let Some(job) = job.filter(|j| j.preview) {
+            self.preview_done(&job);
+        }
+        inner.batch.set(Batch::None);
         self.refresh();
     }
 
@@ -943,6 +995,34 @@ fn row_factory(bus: &Bus) -> gtk::SignalListItemFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletes_wait_for_their_batch() {
+        let entry = |name: &str| FileEntry {
+            id: FileId {
+                folder: "/DCIM".into(),
+                name: name.into(),
+            },
+            kind: canondox_core::FileKind::Jpeg,
+            size: 1,
+            modified: None,
+            width: None,
+            height: None,
+        };
+        let batch = |names: &[&str]| Batched {
+            files: names.iter().map(|n| entry(n)).collect(),
+            options: DownloadOptions::default(),
+            custom: false,
+            deletes: Vec::new(),
+        };
+        let mut pending = VecDeque::from([batch(&["a", "b"]), batch(&["b", "c"])]);
+        let ids = ["a", "b", "z"].map(|n| entry(n).id).to_vec();
+        let now = defer_deletes(&mut pending, ids);
+        let names = |ids: &[FileId]| ids.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&now), ["z"]);
+        assert_eq!(names(&pending[0].deletes), ["a"]);
+        assert_eq!(names(&pending[1].deletes), ["b"]);
+    }
 
     #[test]
     fn speed_and_eta() {

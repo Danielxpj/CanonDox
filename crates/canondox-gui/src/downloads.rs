@@ -680,12 +680,7 @@ impl Downloads {
         let shown: Vec<String> = inner
             .profile
             .model()
-            .map(|m| {
-                m.iter::<gtk::StringObject>()
-                    .filter_map(Result::ok)
-                    .map(|s| s.string().to_string())
-                    .collect()
-            })
+            .map(|m| strings(&m))
             .unwrap_or_default();
         if shown != names {
             inner.profile.set_model(Some(&gtk::StringList::new(&names)));
@@ -922,6 +917,16 @@ fn example_files() -> Vec<FileEntry> {
 }
 
 /// Diálogo de carpeta; `run` recibe `None` si se cancela.
+/// Textos de una lista desplegable. El modelo declara sus elementos como GObject, y pedirle otro
+/// tipo a `iter` termina el programa.
+fn strings(model: &gio::ListModel) -> Vec<String> {
+    model
+        .iter::<glib::Object>()
+        .filter_map(|o| o.ok().and_downcast::<gtk::StringObject>())
+        .map(|s| s.string().to_string())
+        .collect()
+}
+
 pub fn choose_folder(
     parent: &impl IsA<gtk::Widget>,
     title: &str,
