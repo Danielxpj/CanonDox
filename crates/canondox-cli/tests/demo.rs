@@ -145,7 +145,6 @@ fn closed_stdout_ends_quietly() {
 // --- Con el núcleo y la cámara simulada ---
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn templates_and_profiles() {
     let sandbox = Sandbox::new();
     let example = sandbox.ok(&["plantilla", "{year}/{name}.{ext}"]);
@@ -172,7 +171,6 @@ fn templates_and_profiles() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn camera_information() {
     let sandbox = Sandbox::new();
     assert_eq!(sandbox.json(&["detectar"]).as_array().unwrap().len(), 1);
@@ -184,7 +182,6 @@ fn camera_information() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn listing_and_filters() {
     let sandbox = Sandbox::new();
     let all = names(&sandbox.json(&["listar"]));
@@ -198,7 +195,6 @@ fn listing_and_filters() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn downloads_once_and_simulates() {
     let sandbox = Sandbox::new();
     let destination = sandbox.path().join("fotos");
@@ -228,7 +224,6 @@ fn downloads_once_and_simulates() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn deleting_after_download_needs_confirmation() {
     let sandbox = Sandbox::new();
     let args = [
@@ -248,7 +243,6 @@ fn deleting_after_download_needs_confirmation() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn deletion_is_guarded() {
     let sandbox = Sandbox::new();
     sandbox.fails(2, &["--demo", "borrar", "--ultimas", "1"]);
@@ -261,7 +255,6 @@ fn deletion_is_guarded() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn capture_with_and_without_download() {
     let sandbox = Sandbox::new();
     let shots = records(&sandbox.ok(&["--demo", "--json", "capturar", "-n", "2"]));
@@ -271,7 +264,6 @@ fn capture_with_and_without_download() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn settings() {
     let sandbox = Sandbox::new();
     assert!(
@@ -297,7 +289,6 @@ fn settings() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn sequences() {
     let sandbox = Sandbox::new();
     for args in [
@@ -314,7 +305,6 @@ fn sequences() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn live_view_and_movie() {
     let sandbox = Sandbox::new();
     sandbox.ok(&["--demo", "vista", "--salida", "v.jpg"]);
@@ -328,7 +318,6 @@ fn live_view_and_movie() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn uploads_and_folders() {
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.path().join("LOGO.JPG"), b"\xff\xd8\xff\xd9").unwrap();
@@ -343,7 +332,6 @@ fn uploads_and_folders() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn ctrl_c_ends_tether_cleanly() {
     let sandbox = Sandbox::new();
     let mut child = sandbox
@@ -372,7 +360,6 @@ fn ctrl_c_ends_tether_cleanly() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn interrupted_timelapse_keeps_its_photos() {
     let sandbox = Sandbox::new();
     let mut child = sandbox
@@ -412,7 +399,6 @@ fn interrupted_timelapse_keeps_its_photos() {
 }
 
 #[test]
-#[ignore = "requiere núcleo"]
 fn closed_reader_stops_the_stream() {
     let sandbox = Sandbox::new();
     let mut child = sandbox

@@ -281,7 +281,7 @@ impl SequencePanel {
         self.progress.cancel.connect_clicked(move |button| {
             let Some(panel) = weak.upgrade() else { return };
             if let Some(session) = panel.session.borrow().as_ref() {
-                session.send(Command::Cancel);
+                session.send(Command::CancelSequence);
             }
             button.set_sensitive(false);
             button.set_label("Cancelando…");

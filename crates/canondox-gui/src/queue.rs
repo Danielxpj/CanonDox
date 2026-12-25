@@ -465,7 +465,7 @@ impl Queue {
         }
         if self.busy() {
             self.0.cancelled.set(true);
-            self.0.bus.send(Act::Send(Command::Cancel));
+            self.0.bus.send(Act::Send(Command::CancelDownloads));
             self.0.cancel.set_sensitive(false);
         }
         self.refresh();

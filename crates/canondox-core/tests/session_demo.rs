@@ -116,7 +116,6 @@ fn the_demo_lists_and_shows_thumbnails() {
 }
 
 #[test]
-#[ignore = "requiere download"]
 fn downloads_and_then_skips_what_it_already_has() {
     let dir = tempfile::tempdir().unwrap();
     let (session, handle) = start(MockCamera::builder().latency(0.0));
@@ -134,7 +133,31 @@ fn downloads_and_then_skips_what_it_already_has() {
 }
 
 #[test]
-#[ignore = "requiere download"]
+fn hook_problems_reach_the_user_without_failing_the_photo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, handle) = start(MockCamera::builder().latency(0.0));
+    session.send(Command::Download {
+        // Una que ninguna otra prueba baja: comparten el historial.
+        files: pick(&handle, &["IMG_0006.CR3"]),
+        options: DownloadOptions {
+            hook: Some(vec!["false".into()]),
+            ..options(dir.path())
+        },
+    });
+    let mut notices = Vec::new();
+    let summary = wait(&session, |event| match event {
+        Event::Notice(text) => {
+            notices.push(text);
+            None
+        }
+        Event::DownloadFinished(summary) => Some(summary),
+        _ => None,
+    });
+    assert_eq!((summary.saved, summary.failed), (1, 0));
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[test]
 fn bad_files_do_not_stop_the_batch_nor_get_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let names = ["IMG_0002.JPG", "IMG_0003.CR3", "IMG_0004.CR3"];
@@ -158,7 +181,6 @@ fn bad_files_do_not_stop_the_batch_nor_get_deleted() {
 }
 
 #[test]
-#[ignore = "requiere download"]
 fn cancelling_leaves_no_partial_file() {
     let dir = tempfile::tempdir().unwrap();
     let (session, handle) = start(MockCamera::builder().latency(5.0));
@@ -182,7 +204,6 @@ fn cancelling_leaves_no_partial_file() {
 }
 
 #[test]
-#[ignore = "requiere download"]
 fn tether_saves_both_files_of_a_remote_shot() {
     let dir = tempfile::tempdir().unwrap();
     let (session, _handle) = start(MockCamera::builder().latency(0.0));

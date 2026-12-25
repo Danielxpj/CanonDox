@@ -11,7 +11,9 @@ use canondox_core::{
     FileId, FileKind, gphoto,
 };
 use std::{
-    env, fs,
+    env,
+    ffi::{CStr, c_char},
+    fs,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Command,
@@ -227,6 +229,31 @@ fn disco() {
 }
 
 /// Con el límite de tamaño de archivo del proceso, escribir falla igual que en un disco lleno.
+/// Aunque el proceso esté en español, como el de GTK, los valores no se traducen.
+#[test]
+fn valores_sin_traducir() {
+    unsafe extern "C" {
+        fn setlocale(category: i32, locale: *const c_char) -> *mut c_char;
+        fn dgettext(domain: *const c_char, text: *const c_char) -> *mut c_char;
+    }
+    const LC_ALL: i32 = 6;
+    let Some(_) = isolated("valores_sin_traducir", this_test(), |_, command| {
+        command.env("LC_ALL", "en_US.UTF-8").env("LANGUAGE", "es");
+    }) else {
+        return;
+    };
+    // SAFETY: proceso propio y cadenas terminadas en cero.
+    if unsafe { setlocale(LC_ALL, c"".as_ptr()) }.is_null() {
+        println!("omitida: falta el idioma en_US.UTF-8");
+        return;
+    }
+    let _ = gphoto::detect();
+    // SAFETY: ídem; `dgettext` devuelve memoria estática.
+    let text =
+        unsafe { CStr::from_ptr(dgettext(c"libgphoto2-6".as_ptr(), c"Memory card".as_ptr())) };
+    assert_eq!(text, c"Memory card");
+}
+
 #[test]
 fn destino_lleno() {
     let mut shell = Command::new("sh");

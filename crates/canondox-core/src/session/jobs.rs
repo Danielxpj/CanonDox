@@ -27,6 +27,10 @@ pub(super) trait Fetcher {
         file: &FileEntry,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<(FileOutcome, bool)>;
+    /// Problemas que no impidieron guardar la última foto.
+    fn take_warnings(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn counter(&self) -> u64;
     fn set_counter(&mut self, value: u64);
 }
@@ -39,6 +43,9 @@ impl Fetcher for Downloader {
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<(FileOutcome, bool)> {
         Downloader::fetch(self, backend, file, progress)
+    }
+    fn take_warnings(&mut self) -> Vec<String> {
+        Downloader::take_warnings(self)
     }
     fn counter(&self) -> u64 {
         self.counter
@@ -285,8 +292,11 @@ impl Worker {
                         total_bytes: total,
                     });
                 }
-                !inbox.interrupted()
+                !(inbox.interrupted() || inbox.cancel_downloads)
             });
+        for warning in job.fetcher.take_warnings() {
+            out.notice(warning);
+        }
         match result {
             Ok((outcome, deleted)) => {
                 match &outcome {
@@ -356,6 +366,13 @@ impl Worker {
     }
 
     pub(super) fn cancel_downloads(&mut self) {
+        self.cancel_requested_downloads();
+        if let Some(tether) = self.tether.as_mut() {
+            tether.pending.clear();
+        }
+    }
+
+    pub(super) fn cancel_requested_downloads(&mut self) {
         self.finish_job(true);
         for _ in self.jobs.drain(..) {
             self.out.emit(Event::DownloadFinished(DownloadSummary {
@@ -363,9 +380,7 @@ impl Worker {
                 ..Default::default()
             }));
         }
-        if let Some(tether) = self.tether.as_mut() {
-            tether.pending.clear();
-        }
+        self.cancel_file_ops(|op| matches!(op, FileOp::Delete { .. }));
     }
 
     fn awaits_download(&self, id: &FileId) -> bool {
@@ -477,8 +492,12 @@ impl Worker {
         self.add_file(id, false, 0)
     }
 
-    pub(super) fn cancel_file_ops(&mut self) {
+    pub(super) fn cancel_file_ops(&mut self, scope: impl Fn(&FileOp) -> bool) {
         for op in std::mem::take(&mut self.file_ops) {
+            if !scope(&op) {
+                self.file_ops.push_back(op);
+                continue;
+            }
             match op {
                 FileOp::Delete {
                     ids,

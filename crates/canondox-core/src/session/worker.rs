@@ -214,6 +214,12 @@ impl Worker {
             if std::mem::take(&mut self.inbox.cancel) {
                 self.cancel_active()?;
             }
+            if std::mem::take(&mut self.inbox.cancel_downloads) {
+                self.cancel_requested_downloads();
+            }
+            if std::mem::take(&mut self.inbox.cancel_sequence) {
+                self.cancel_sequences()?;
+            }
             self.step()?;
         }
     }
@@ -495,6 +501,8 @@ impl Worker {
             Command::Thumbnail(_)
             | Command::CancelThumbnails
             | Command::Cancel
+            | Command::CancelDownloads
+            | Command::CancelSequence
             | Command::Close => Ok(()),
         }
     }
@@ -656,8 +664,12 @@ impl Worker {
 
     fn cancel_active(&mut self) -> Step {
         self.cancel_downloads();
-        self.cancel_file_ops();
+        self.cancel_file_ops(|_| true);
         self.cancel_listing();
+        self.cancel_sequences()
+    }
+
+    fn cancel_sequences(&mut self) -> Step {
         self.end_sequence(true)?;
         for _ in self.sequences.drain(..) {
             self.out.emit(Event::SequenceFinished { cancelled: true });

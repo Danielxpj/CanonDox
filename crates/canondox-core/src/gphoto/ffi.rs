@@ -13,12 +13,13 @@ use std::{
     os::fd::IntoRawFd,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     ptr,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, Once, PoisonError},
 };
 
 unsafe extern "C" {
     fn free(ptr: *mut c_void);
     fn dgettext(domain: *const c_char, msgid: *const c_char) -> *mut c_char;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
 /// Error de libgphoto2 aún sin interpretar.
@@ -32,7 +33,25 @@ pub(super) struct Failure {
 /// cámaras mientras otro hilo abre o cierra una.
 pub(super) fn driver_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    static ENGLISH: Once = Once::new();
+    let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    ENGLISH.call_once(keep_english);
+    guard
+}
+
+/// GTK activa el idioma del sistema y entonces libgphoto2 traduce los valores de los ajustes, que
+/// son los mismos textos que hay que devolverle. Sin catálogo quedan en inglés: así un preset
+/// guardado en la interfaz sirve en la terminal, y las etiquetas las traduce CanonDox.
+fn keep_english() {
+    // SAFETY: con asa nula, `dlsym` busca en lo ya enlazado. Las versiones de libgphoto2 sin esta
+    // función devuelven nulo y siguen traduciendo; `translated` cubre ese caso.
+    unsafe {
+        let symbol = dlsym(ptr::null_mut(), c"gp_init_localedir".as_ptr());
+        if !symbol.is_null() {
+            let init: extern "C" fn(*const c_char) -> c_int = std::mem::transmute(symbol);
+            init(c"/nonexistent".as_ptr());
+        }
+    }
 }
 
 pub(super) fn c_string(text: &str) -> Result<CString> {

@@ -91,6 +91,11 @@ pub enum Command {
     SyncClock,
     /// Cancela descarga, subida, listado o secuencia en curso.
     Cancel,
+    /// Cancela las descargas pedidas, y los borrados pendientes, que pueden depender de ellas.
+    /// No toca la secuencia ni las fotos que esperan la descarga automática.
+    CancelDownloads,
+    /// Detiene la secuencia en curso y las que esperan; las descargas siguen.
+    CancelSequence,
     Close,
 }
 

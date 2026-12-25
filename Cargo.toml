@@ -17,5 +17,12 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# Sin optimizar, decodificar y generar imágenes es demasiado lento para la vista en vivo.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.canondox-core]
+opt-level = 1
+
 [profile.release]
 lto = "thin"

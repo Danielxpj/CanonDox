@@ -401,6 +401,48 @@ fn cancelling_a_download_also_cancels_the_delete_behind_it() {
 }
 
 #[test]
+fn cancelling_downloads_leaves_the_sequence_alone() {
+    let mut rig = Rig::new(
+        MockCamera::builder()
+            .latency(2.0)
+            .setting("imageformat", "RAW"),
+    );
+    let files = rig.files("CR3", 3);
+    let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
+    rig.download(files);
+    rig.send(Command::Delete(ids));
+    rig.until("avance", |e| matches!(e, Event::DownloadProgress { .. }));
+    rig.send(timelapse(200, Some(3)));
+    let started = Instant::now();
+    rig.send(Command::CancelDownloads);
+    assert!(rig.summary().cancelled);
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert!(!rig.finished());
+    assert_eq!(rig.camera.captures().len(), 3);
+    assert_eq!(rig.camera.files().len(), 63, "no se borró nada");
+}
+
+#[test]
+fn cancelling_a_sequence_keeps_its_downloads() {
+    let mut rig = Rig::new(
+        MockCamera::builder()
+            .latency(1.0)
+            .setting("imageformat", "RAW"),
+    );
+    let options = rig.options();
+    rig.send(Command::Tether(Some(options)));
+    // Con tan poco margen las fotos se acumulan sin bajar hasta que termine.
+    rig.send(timelapse(100, None));
+    rig.until("tres disparos", |e| {
+        matches!(e, Event::SequenceProgress { done: 3, .. })
+    });
+    rig.send(Command::CancelSequence);
+    assert!(rig.finished());
+    let shots = rig.camera.captures().len();
+    rig.gather(shots, is_saved);
+}
+
+#[test]
 fn delete_after_is_announced() {
     let mut rig = Rig::fast();
     let files = rig.files("JPG", 1);
@@ -546,7 +588,7 @@ fn bulb_opens_closes_and_restores() {
 
 #[test]
 fn bulb_always_releases_the_shutter() {
-    for command in [Command::Cancel, Command::Close] {
+    for command in [Command::Cancel, Command::CancelSequence, Command::Close] {
         let mut rig = Rig::fast();
         rig.send(bulb(60_000));
         let deadline = Instant::now() + Duration::from_secs(5);

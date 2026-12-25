@@ -399,7 +399,7 @@ impl Worker {
         let mut shown = 0;
         loop {
             self.inbox.drain(&self.out);
-            if self.inbox.interrupted() {
+            if self.inbox.interrupted() || self.inbox.cancel_sequence {
                 return false;
             }
             let elapsed = started.elapsed();

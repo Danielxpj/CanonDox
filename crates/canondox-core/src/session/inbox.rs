@@ -49,6 +49,9 @@ pub(super) struct Inbox {
     thumb_set: HashSet<FileId>,
     /// Hay que detener lo que esté en curso; lo consume el bucle principal.
     pub cancel: bool,
+    /// Ídem, solo para las descargas o solo para la secuencia.
+    pub cancel_downloads: bool,
+    pub cancel_sequence: bool,
     pub close: bool,
 }
 
@@ -68,6 +71,8 @@ impl Inbox {
             thumbs: VecDeque::new(),
             thumb_set: HashSet::new(),
             cancel: false,
+            cancel_downloads: false,
+            cancel_sequence: false,
             close: false,
         }
     }
@@ -124,7 +129,17 @@ impl Inbox {
         match command {
             Command::Cancel => {
                 self.cancel = true;
-                self.discard_queued(out);
+                self.discard_queued(out, |_| true);
+            }
+            Command::CancelDownloads => {
+                self.cancel_downloads = true;
+                self.discard_queued(out, |c| {
+                    matches!(c, Command::Download { .. } | Command::Delete(_))
+                });
+            }
+            Command::CancelSequence => {
+                self.cancel_sequence = true;
+                self.discard_queued(out, |c| matches!(c, Command::RunSequence(_)));
             }
             Command::Close => self.close = true,
             Command::Thumbnail(id) => {
@@ -140,10 +155,13 @@ impl Inbox {
         }
     }
 
-    /// Cancela lo encolado antes del `Cancel`; lo que llegue después sí se ejecuta. Los borrados
+    /// Cancela lo encolado antes de la orden de cancelar que esté en `scope`; lo que llegue después sí se ejecuta. Los borrados
     /// también caen: pueden depender de una descarga que ya no terminará.
-    fn discard_queued(&mut self, out: &Out) {
+    fn discard_queued(&mut self, out: &Out, scope: impl Fn(&Command) -> bool) {
         self.queue.retain(|command| {
+            if !scope(command) {
+                return true;
+            }
             let action = match command {
                 Command::Download { .. } => {
                     out.emit(Event::DownloadFinished(DownloadSummary {
