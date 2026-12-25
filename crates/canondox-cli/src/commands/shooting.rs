@@ -46,42 +46,51 @@ pub fn capture(
     args: &CaptureArgs,
     options: Option<DownloadOptions>,
 ) -> Outcome {
-    /// La orden de enfocar no avisa al terminar, y el disparo la anula.
-    const FOCUS_TIME: Duration = Duration::from_secs(1);
     let mut watch = match &options {
         Some(options) => Some(Watch::start(client, options)?),
         None => None,
     };
-    for shot in 1..=args.cantidad {
-        let mut observe = |event: &Event| {
-            if let Some(watch) = &mut watch {
-                watch.observe(event, out);
-            }
-        };
-        if args.enfocar {
-            let failures = client.settle(Command::Autofocus, &mut observe)?;
-            if !failures.is_empty() {
-                return Err(Failure::general(failures.join("; ")));
-            }
-            client.pause(FOCUS_TIME, &mut observe)?;
-        }
-        if client.interrupted() {
-            return Err(Failure::cancelled());
-        }
-        let id = client.capture(&mut observe)?;
-        if let Some(watch) = &mut watch {
-            watch.check()?;
-        }
-        captured(out, id.as_ref(), shot, Some(args.cantidad))?;
-    }
-    let code = match (watch, options) {
-        (Some(watch), Some(options)) => {
-            let summary = watch.finish(client, out, options)?;
-            exit_code(&summary, client.interrupted())
-        }
-        _ => OK,
+    let result =
+        (1..=args.cantidad).try_for_each(|shot| take_shot(client, out, args, shot, &mut watch));
+    let (Some(watch), Some(options)) = (watch, options) else {
+        return result.map(|()| OK);
     };
-    Ok(code)
+    // Aunque algo falle a medias, las fotos ya hechas se descargan o al menos se enumeran.
+    if client.is_closed() {
+        return result.map(|()| OK);
+    }
+    let summary = watch.finish(client, out, options);
+    result?;
+    Ok(exit_code(&summary?, client.interrupted()))
+}
+
+fn take_shot(
+    client: &mut Client,
+    out: &mut Output,
+    args: &CaptureArgs,
+    shot: u32,
+    watch: &mut Option<Watch>,
+) -> Outcome<()> {
+    /// La orden de enfocar no avisa al terminar, y el disparo la anula.
+    const FOCUS_TIME: Duration = Duration::from_secs(1);
+    let mut observe = |event: &Event| {
+        if let Some(watch) = watch {
+            watch.observe(event, out);
+        }
+    };
+    if args.enfocar {
+        let failures = client.settle(Command::Autofocus, &mut observe)?;
+        if !failures.is_empty() {
+            return Err(Failure::general(failures.join("; ")));
+        }
+        client.pause(FOCUS_TIME, &mut observe)?;
+    }
+    let id = client.capture(&mut observe)?;
+    if let Some(watch) = watch {
+        watch.count_shots(1, None);
+        watch.check()?;
+    }
+    captured(out, id.as_ref(), shot, Some(args.cantidad))
 }
 
 pub fn movie(client: &mut Client, out: &mut Output, command: &VideoCommand) -> Outcome {
@@ -175,7 +184,7 @@ pub fn live_view(client: &mut Client, out: &mut Output, args: &LiveArgs) -> Outc
     {
         return Err(Error::Unsupported("vista en vivo".into()).into());
     }
-    client.send(Command::LiveView(true));
+    client.start(Command::LiveView(true))?;
     let result = match &args.salida {
         Some(path) => next_frame(client).and_then(|frame| {
             files::save_local(path, &frame, args.reemplazar)?;
@@ -382,13 +391,18 @@ fn run_sequence(
         Sequence::Bulb { .. } => ("Exposición (s)", "seconds"),
         _ => ("Disparos", "shots"),
     };
+    let exposure = match sequence {
+        Sequence::Bulb { exposure } => Some(exposure),
+        _ => None,
+    };
     let bar = progress::bar(0, "{msg} {pos}/{len} {wide_bar} {elapsed}");
     bar.set_message(label);
     let mut shots = 0;
     let mut failures = 0;
-    client.send(Command::RunSequence(sequence));
+    client.start(Command::RunSequence(sequence))?;
     // `SequenceFinished` llega siempre, también si la secuencia no pudo empezar.
-    let cancelled = client.wait(|event| {
+    let mut taken = 0;
+    let cancelled = client.wait_shooting(|event| {
         if let Some(watch) = watch {
             watch.observe(&event, out);
             watch.check()?;
@@ -399,6 +413,7 @@ fn run_sequence(
                 bar.suspend(|| captured(out, Some(&id), shots, None))?;
             }
             Event::SequenceProgress { done, total } => {
+                taken = done as usize;
                 if let Some(total) = total {
                     bar.set_length(total.into());
                 }
@@ -419,5 +434,12 @@ fn run_sequence(
         Ok(None)
     });
     bar.finish_and_clear();
-    Ok((cancelled?, failures))
+    let cancelled = cancelled?;
+    if let Some(watch) = watch {
+        if exposure.is_some() {
+            taken = usize::from(!cancelled);
+        }
+        watch.count_shots(taken, exposure);
+    }
+    Ok((cancelled, failures))
 }

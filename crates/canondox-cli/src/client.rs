@@ -17,12 +17,22 @@ const TICK: Duration = Duration::from_millis(100);
 /// Tras Ctrl+C, cuánto se espera a que la operación en curso confirme la cancelación.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(20);
+/// Ídem si la cámara seguía exponiendo: hasta que no termine no se puede cerrar la sesión, y salir
+/// antes la dejaría bloqueada.
+const EXPOSURE_CLOSE_GRACE: Duration = Duration::from_secs(20 * 60);
+/// Cuánto se espera callado a que acabe una exposición tras Ctrl+C.
+const PATIENCE_NOTE: Duration = Duration::from_secs(2);
 
 pub struct Client {
     session: Session,
     events: mpsc::Receiver<Event>,
     interrupt: Interrupt,
     cancelled_at: Option<Instant>,
+    /// Plazo para confirmar una cancelación.
+    pub grace: Duration,
+    /// Hay un disparo en curso: no se puede interrumpir y dura lo que dure la exposición.
+    shooting: bool,
+    patience_noted: bool,
     closed: bool,
     fences: u32,
     /// Guarda los avisos en `last_notice` en vez de mostrarlos.
@@ -51,6 +61,9 @@ impl Client {
             events,
             interrupt,
             cancelled_at: None,
+            grace: CANCEL_GRACE,
+            shooting: false,
+            patience_noted: false,
             closed: false,
             fences: 0,
             muted: false,
@@ -77,7 +90,48 @@ impl Client {
                     .unwrap_or_else(|| "la cámara no entregó su información".into()),
             ));
         }
+        // Un Ctrl+C durante la apertura ya se atendió: la acción no debe llegar a empezar.
+        if self.interrupted() {
+            return Err(Failure::cancelled());
+        }
         Ok(())
+    }
+
+    /// Envía una orden que inicia un trabajo, salvo que ya se haya pedido parar. Las que deshacen
+    /// algo se envían siempre.
+    pub fn start(&self, command: Command) -> Outcome<()> {
+        let cleans_up = matches!(
+            command,
+            Command::Tether(None)
+                | Command::Movie(false)
+                | Command::LiveView(false)
+                | Command::Thumbnail(_)
+        );
+        if self.interrupted() && !cleans_up {
+            return Err(Failure::cancelled());
+        }
+        self.send(command);
+        Ok(())
+    }
+
+    /// Espera a que termine un disparo o una secuencia. No hay plazo tras Ctrl+C: la cámara puede
+    /// estar en mitad de una exposición larga.
+    pub fn wait_shooting<T>(
+        &mut self,
+        pick: impl FnMut(Event) -> Outcome<Option<T>>,
+    ) -> Outcome<T> {
+        self.shooting = true;
+        let result = self.wait(pick);
+        // Si no se llegó a saber cómo acabó, el cierre también tendrá paciencia.
+        self.shooting = result.is_err();
+        if self.cancelled_at.is_some() {
+            self.cancelled_at = Some(Instant::now());
+        }
+        result
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn send(&self, command: Command) {
@@ -111,7 +165,13 @@ impl Client {
                     self.send(Command::Cancel);
                     self.cancelled_at = Some(Instant::now());
                 }
-                Some(at) if at.elapsed() > CANCEL_GRACE => return Err(Failure::cancelled()),
+                Some(at) if self.shooting => {
+                    if at.elapsed() > PATIENCE_NOTE && !self.patience_noted {
+                        self.patience_noted = true;
+                        note("Esperando a que la cámara termine la exposición...");
+                    }
+                }
+                Some(at) if at.elapsed() > self.grace => return Err(Failure::cancelled()),
                 Some(_) => {}
             }
         }
@@ -163,7 +223,7 @@ impl Client {
         command: Command,
         mut pick: impl FnMut(Event) -> Option<T>,
     ) -> Outcome<T> {
-        self.send(command);
+        self.start(command)?;
         let interrupt = self.interrupt.clone();
         self.wait(|event| match event {
             Event::Failed { action, message } => Err(if interrupt.is_set() {
@@ -185,7 +245,7 @@ impl Client {
         command: Command,
         observe: impl FnMut(&Event),
     ) -> Outcome<Vec<String>> {
-        self.send(command);
+        self.start(command)?;
         self.idle(observe)
     }
 
@@ -229,19 +289,19 @@ impl Client {
 
     /// Dispara. None si la cámara disparó sin decir todavía qué archivo creó.
     pub fn capture(&mut self, mut observe: impl FnMut(&Event)) -> Outcome<Option<FileId>> {
-        self.send(Command::Capture);
+        self.start(Command::Capture)?;
         let mark = self.mark();
         let interrupt = self.interrupt.clone();
-        self.wait(|event| {
+        self.wait_shooting(|event| {
             observe(&event);
             Ok(match event {
-                Event::Captured(id) => Some(Some(id)),
-                Event::Failed { .. } if interrupt.is_set() => return Err(Failure::cancelled()),
-                Event::Failed { action, message } => return Err(failed(&action, &message)),
-                event if reached(&event, &mark) => Some(None),
+                Event::Captured(id) => Some(Ok(Some(id))),
+                Event::Failed { .. } if interrupt.is_set() => Some(Err(Failure::cancelled())),
+                Event::Failed { action, message } => Some(Err(failed(&action, &message))),
+                event if reached(&event, &mark) => Some(Ok(None)),
                 _ => None,
             })
-        })
+        })?
     }
 
     /// Atiende sucesos durante un tiempo fijo.
@@ -292,7 +352,13 @@ impl Client {
             self.send(Command::Cancel);
         }
         self.send(Command::Close);
-        let deadline = Instant::now() + CLOSE_GRACE;
+        let grace = if self.shooting {
+            note("Esperando a que la cámara termine la exposición...");
+            EXPOSURE_CLOSE_GRACE
+        } else {
+            CLOSE_GRACE
+        };
+        let deadline = Instant::now() + grace;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.events.recv_timeout(left) {
                 Ok(Event::Closed { reason }) => {

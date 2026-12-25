@@ -415,3 +415,31 @@ fn closed_reader_stops_the_stream() {
     assert_eq!(start, [0xff, 0xd8]);
     assert_eq!(output.status.code(), Some(141), "{}", stderr(&output));
 }
+
+#[test]
+fn a_bulb_photo_is_downloaded() {
+    let sandbox = Sandbox::new();
+    let args = "--demo secuencia bulb --exposicion 300ms --descargar --destino fotos";
+    sandbox.ok(&args.split(' ').collect::<Vec<_>>());
+    assert_eq!(files_under(&sandbox.path().join("fotos")), 2);
+}
+
+#[test]
+fn interrupted_captures_are_accounted_for() {
+    let sandbox = Sandbox::new();
+    let args = "--demo capturar -n 200 --descargar --destino fotos";
+    let mut child = sandbox
+        .command(&args.split(' ').collect::<Vec<_>>())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while let Some(Ok(line)) = lines.next() {
+        if line.starts_with("Disparo 2/") {
+            signal(child.id());
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{}", stderr(&output));
+}

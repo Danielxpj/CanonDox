@@ -18,7 +18,11 @@ use std::{
     io::{self, Write},
     rc::Rc,
     sync::{Arc, Mutex},
+    time::Duration,
 };
+
+/// Un aviso con este texto retrasa los sucesos que lo siguen.
+const PAUSE: &str = "pausa";
 
 /// Respuesta a una orden: `None` deja la respuesta habitual.
 type Script = dyn FnMut(&Command) -> Option<Vec<Event>> + Send;
@@ -130,6 +134,9 @@ pub fn run(
                 break;
             }
             for event in script(&command).unwrap_or_else(|| usual(&command)) {
+                if matches!(&event, Event::Notice(text) if text == PAUSE) {
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
                 let _ = event_tx.try_send(event);
             }
         }
@@ -391,6 +398,122 @@ mod tests {
         assert_eq!(endless.result, Ok(OK));
         assert_eq!(endless.names(), ["RunSequence", "Cancel", "Close"]);
         assert_eq!(timelapse(&["-n", "9"]).result, Ok(CANCELLED));
+    }
+
+    /// La cámara termina la exposición mucho después de la paciencia habitual.
+    #[test]
+    fn an_interrupted_capture_waits_for_the_exposure() {
+        let interrupt = Interrupt::default();
+        let press = interrupt.clone();
+        let shot = entry("/s/DCIM/101CANON", "IMG_0009.CR3", "hoy");
+        let id = shot.id.clone();
+        let script: Box<Script> = Box::new(move |c| {
+            matches!(c, Command::Capture).then(|| {
+                press.trigger();
+                std::thread::sleep(Duration::from_millis(600));
+                vec![Event::Captured(id.clone()), Event::FileAdded(shot.clone())]
+            })
+        });
+        let args = CaptureArgs {
+            cantidad: 3,
+            enfocar: false,
+            descargar: true,
+            output: Default::default(),
+        };
+        let run = run(true, &interrupt, script, |c, out| {
+            c.grace = Duration::from_millis(100);
+            let result = shooting::capture(c, out, &args, Some(DownloadOptions::default()));
+            assert!(!c.is_closed());
+            result
+        });
+        assert_eq!(run.result, Err(Failure::cancelled()));
+        assert!(
+            run.text().contains("IMG_0009.CR3"),
+            "se informa del disparo"
+        );
+        assert_eq!(
+            run.names(),
+            ["Tether", "Capture", "Cancel", "Tether", "Close"]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_while_opening_prevents_the_action() {
+        let interrupt = Interrupt::default();
+        interrupt.trigger();
+        let run = run(true, &interrupt, quiet(), |c, _| {
+            c.start(Command::Capture).map(|()| OK)
+        });
+        assert_eq!(run.result, Err(Failure::cancelled()));
+        assert_eq!(run.names(), ["Cancel", "Close"]);
+    }
+
+    #[test]
+    fn a_failed_capture_still_downloads_the_previous_ones() {
+        let shot = entry("/s/DCIM/101CANON", "IMG_0009.CR3", "hoy");
+        let mut shots = 0;
+        let script: Box<Script> = Box::new(move |c| {
+            matches!(c, Command::Capture).then(|| {
+                shots += 1;
+                if shots == 1 {
+                    vec![
+                        Event::Captured(shot.id.clone()),
+                        Event::FileAdded(shot.clone()),
+                    ]
+                } else {
+                    // Su descarga termina cuando el segundo disparo ya falló.
+                    vec![
+                        Event::Failed {
+                            action: "Capturar".into(),
+                            message: "sin enfoque".into(),
+                        },
+                        saved(shot.id.clone()),
+                    ]
+                }
+            })
+        });
+        let run = capture_with_download(3, script);
+        assert_eq!(run.result, Err(Failure::general("Capturar: sin enfoque")));
+        assert!(
+            run.text().contains("\"status\":\"saved\""),
+            "{}",
+            run.text()
+        );
+        assert_eq!(
+            run.names(),
+            ["Tether", "Capture", "Capture", "Tether", "Cancel", "Close"]
+        );
+    }
+
+    fn bulb(events: Vec<Event>) -> Run {
+        let Sub::Secuencia(command) =
+            parse(&["secuencia", "bulb", "--exposicion", "1s", "--descargar"])
+        else {
+            panic!()
+        };
+        let script: Box<Script> = Box::new(move |c| {
+            matches!(c, Command::RunSequence(_)).then(|| {
+                let end = Event::SequenceFinished { cancelled: false };
+                [vec![end], events.clone()].concat()
+            })
+        });
+        run(true, &Interrupt::default(), script, |c, out| {
+            shooting::sequence(c, out, &command, Some(DownloadOptions::default()))
+        })
+    }
+
+    #[test]
+    fn a_bulb_photo_is_waited_for() {
+        // Más de lo que se espera por el segundo archivo de una toma.
+        let shot = entry("/s/DCIM/101CANON", "IMG_0009.CR3", "hoy");
+        let late = bulb(vec![
+            Event::Notice(PAUSE.into()),
+            Event::FileAdded(shot.clone()),
+            saved(shot.id),
+        ]);
+        assert_eq!(late.result, Ok(OK));
+        assert!(late.text().contains("IMG_0009.CR3"));
+        assert_eq!(bulb(Vec::new()).result, Ok(PARTIAL), "no llegó nada");
     }
 
     #[test]

@@ -23,6 +23,10 @@ use std::{
 
 /// Pausa máxima sin noticias antes de dar por perdida una descarga automática.
 const STALLED: Duration = Duration::from_secs(10);
+/// Cuánto puede tardar en aparecer un disparo que la cámara dio por hecho sin decir qué archivo
+/// creó. Con la exposición conocida se cuenta otro tanto, por la reducción de ruido.
+const UNKNOWN_SHOT: Duration = Duration::from_secs(45);
+const SHOT_MARGIN: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 const BAR: &str =
     "{wide_msg} {bar:24} {decimal_bytes}/{decimal_total_bytes} {decimal_bytes_per_sec} {eta}";
 
@@ -156,7 +160,7 @@ fn download_files(
     let mut reports = Vec::new();
     let mut started = false;
     let mut rejected: Option<Failure> = None;
-    client.send(Command::Download { files, options });
+    client.start(Command::Download { files, options })?;
     let result = client.wait(|event| {
         match event {
             Event::DownloadStarted { bytes, .. } => {
@@ -209,6 +213,11 @@ pub struct Watch {
     pending: Vec<FileId>,
     finished: HashSet<FileId>,
     entries: HashMap<FileId, FileEntry>,
+    /// Disparos hechos, y los que ya tienen algún archivo (carpeta y nombre sin extensión).
+    shots: usize,
+    seen: HashSet<(String, String)>,
+    /// Plazo para que aparezca el archivo de un disparo.
+    pub shot_wait: Duration,
     /// Una cancelación ya vació la cola de la sesión: lo pendiente no llegará solo.
     dropped: bool,
     summary: DownloadSummary,
@@ -226,13 +235,30 @@ impl Watch {
             pending: Vec::new(),
             finished: HashSet::new(),
             entries: HashMap::new(),
+            shots: 0,
+            seen: HashSet::new(),
+            shot_wait: UNKNOWN_SHOT,
             dropped: false,
             summary: DownloadSummary::default(),
             error: None,
         })
     }
 
+    /// Se hicieron más disparos, cada uno de los cuales tiene que acabar en un archivo.
+    pub fn count_shots(&mut self, shots: usize, exposure: Option<Duration>) {
+        self.shots += shots;
+        if let Some(exposure) = exposure {
+            self.shot_wait = exposure + SHOT_MARGIN;
+        }
+    }
+
+    fn missing(&self) -> usize {
+        self.shots.saturating_sub(self.seen.len())
+    }
+
     fn expect(&mut self, id: &FileId) {
+        let stem = id.name.rsplit_once('.').map_or(&*id.name, |(stem, _)| stem);
+        self.seen.insert((id.folder.clone(), stem.to_owned()));
         if !self.finished.contains(id) && !self.pending.contains(id) {
             self.pending.push(id.clone());
         }
@@ -326,7 +352,9 @@ impl Watch {
         const COMPANIONS: Duration = Duration::from_secs(2);
         let mut quiet_since = Instant::now();
         while !client.interrupted() {
-            let limit = if self.pending.is_empty() || self.dropped {
+            let limit = if self.missing() > 0 {
+                self.shot_wait
+            } else if self.pending.is_empty() || self.dropped {
                 COMPANIONS
             } else {
                 STALLED
@@ -346,11 +374,27 @@ impl Watch {
                 None => {}
             }
         }
-        client.request(Command::Tether(None), |event| {
+        client.send(Command::Tether(None));
+        client.wait(|event| {
             self.observe(&event, out);
-            matches!(event, Event::TetherState(false)).then_some(())
+            Ok(match event {
+                Event::TetherState(false) => Some(()),
+                Event::Failed { action, message } => {
+                    note(&failed(&action, &message).message);
+                    None
+                }
+                _ => None,
+            })
         })?;
         self.check()?;
+        let missing = self.missing();
+        if missing > 0 && !client.interrupted() {
+            note(&format!(
+                "La cámara no entregó {}; búscalas en la tarjeta con «canondox descargar --nuevas».",
+                format::count(missing, "foto", "fotos")
+            ));
+            self.summary.failed += missing;
+        }
         if !client.interrupted() && !self.pending.is_empty() {
             self.recover(client, out, options)?;
         }
@@ -392,7 +436,7 @@ impl Watch {
         if files.is_empty() {
             return Ok(());
         }
-        client.send(Command::Download { files, options });
+        client.start(Command::Download { files, options })?;
         self.pending = known;
         client.wait(|event| {
             self.observe(&event, out);
