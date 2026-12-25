@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.canondox.CanonDox</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>CanonDox</name>
+  <summary>Photo downloads and USB control for Canon cameras</summary>
+  <summary xml:lang="es">Descarga fotos y controla tu cámara Canon por USB</summary>
+  <developer id="dev.canondox">
+    <name>Proyecto CanonDox</name>
+  </developer>
+  <description>
+    <p>CanonDox downloads, organizes and verifies the photos on a Canon camera connected by USB, and controls the camera remotely.</p>
+    <p xml:lang="es">CanonDox descarga, organiza y verifica las fotos de una cámara Canon conectada por USB, y la controla a distancia.</p>
+    <ul>
+      <li>Gallery with filters by date, type and pending downloads, aware of RAW+JPEG pairs</li>
+      <li xml:lang="es">Galería con filtros por fecha, tipo y pendientes, que reconoce las parejas RAW+JPEG</li>
+      <li>Path templates with live preview, profiles, verification and backup copies</li>
+      <li xml:lang="es">Plantillas de ruta con vista previa, perfiles, verificación y copia de respaldo</li>
+      <li>Live view, camera settings and shooting sequences</li>
+      <li xml:lang="es">Vista en vivo, ajustes de la cámara y secuencias de disparo</li>
+    </ul>
+    <p>CanonDox is an independent project, not affiliated with Canon Inc.</p>
+    <p xml:lang="es">CanonDox es un proyecto independiente, sin relación con Canon Inc.</p>
+  </description>
+  <launchable type="desktop-id">dev.canondox.CanonDox.desktop</launchable>
+  <provides>
+    <binary>canondox-gui</binary>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-25"/>
+  </releases>
+</component>

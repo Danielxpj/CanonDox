@@ -251,7 +251,9 @@ dependencies = [
  "chrono",
  "gtk4",
  "image",
+ "kamadak-exif",
  "libadwaita",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
