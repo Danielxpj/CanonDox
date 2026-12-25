@@ -25,7 +25,7 @@ fn localize(command: Command) -> Command {
             Arg::new("ayuda")
                 .short('h')
                 .long("ayuda")
-                .visible_alias("help")
+                .alias("help")
                 .action(ArgAction::HelpLong)
                 .help("Muestra esta ayuda (también --help)")
                 .help_heading("Opciones generales"),
@@ -92,7 +92,6 @@ fn localize_arg(arg: Arg) -> Arg {
 pub fn translate(text: &str) -> String {
     text.replace("Usage:", "Uso:")
         .replace("[OPTIONS]", "[OPCIONES]")
-        .replace("[aliases: --help]", "")
         .lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()

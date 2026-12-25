@@ -346,7 +346,11 @@ pub fn sequence(
         (false, _) if failures > 0 => PARTIAL,
         (false, _) => OK,
     };
-    if let (Some(watch), Some(options)) = (watch, options) {
+    if let (Some(mut watch), Some(options)) = (watch, options) {
+        if endless && client.interrupted() {
+            client.resume();
+            watch.queue_was_dropped();
+        }
         let summary = watch.finish(client, out, options)?;
         if code == OK {
             code = exit_code(&summary, false);

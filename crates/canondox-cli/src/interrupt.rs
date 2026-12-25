@@ -35,6 +35,10 @@ impl Interrupt {
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst) > 0
     }
+    /// Da por atendida la pulsación, para seguir con un trabajo que se puede volver a cancelar.
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
     #[cfg(test)]
     pub fn trigger(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);

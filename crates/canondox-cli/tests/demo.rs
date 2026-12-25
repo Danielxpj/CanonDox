@@ -1,7 +1,7 @@
 //! Pruebas de extremo a extremo: ejecutan el binario con la cámara simulada.
 use serde_json::Value;
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -369,6 +369,46 @@ fn ctrl_c_ends_tether_cleanly() {
         .pop()
         .unwrap();
     assert_eq!(last["event"], "finished");
+}
+
+#[test]
+#[ignore = "requiere núcleo"]
+fn interrupted_timelapse_keeps_its_photos() {
+    let sandbox = Sandbox::new();
+    let mut child = sandbox
+        .command(&[
+            "--demo",
+            "--json",
+            "secuencia",
+            "timelapse",
+            "--intervalo",
+            "300ms",
+            "--descargar",
+            "--destino",
+            "fotos",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut shots = 0;
+    let mut saved = 0;
+    while let Some(Ok(line)) = lines.next() {
+        let event: Value = serde_json::from_str(&line).unwrap();
+        if event["event"] == "captured" {
+            shots += 1;
+            if shots == 2 {
+                signal(child.id());
+            }
+        } else if event["status"] == "saved" {
+            saved += 1;
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(saved >= shots, "{saved} de {shots}");
+    assert_eq!(files_under(&sandbox.path().join("fotos")), saved);
 }
 
 #[test]

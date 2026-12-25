@@ -19,7 +19,7 @@ Códigos de salida:
   3    no se pudo conectar: sin cámara, ocupada, en modo iPhone o desconectada
   4    terminó, pero falló al menos un archivo
   5    ningún archivo coincide con la selección
-  130  cancelado con Ctrl+C
+  130  cancelado con Ctrl+C o por no confirmar
   141  el programa que leía la salida cerró la tubería";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

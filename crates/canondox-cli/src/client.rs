@@ -89,6 +89,12 @@ impl Client {
         self.interrupt.is_set()
     }
 
+    /// Sigue trabajando tras un Ctrl+C que solo ponía fin a la etapa anterior.
+    pub fn resume(&mut self) {
+        self.interrupt.clear();
+        self.cancelled_at = None;
+    }
+
     pub fn interrupt(&self) -> &Interrupt {
         &self.interrupt
     }

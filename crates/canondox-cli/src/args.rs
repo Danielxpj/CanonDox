@@ -246,7 +246,7 @@ pub struct DownloadArgs {
     #[command(flatten)]
     pub output: OutputArgs,
     /// Muestra las rutas previstas sin descargar nada
-    #[arg(long)]
+    #[arg(long, help_heading = "Opciones")]
     pub simular: bool,
 }
 
@@ -444,13 +444,13 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
     /// Permite que la selección abarque todos los archivos de la cámara
-    #[arg(long)]
+    #[arg(long, help_heading = "Opciones")]
     pub todo: bool,
     /// Muestra lo que se borraría sin borrar nada
-    #[arg(long)]
+    #[arg(long, help_heading = "Opciones")]
     pub simular: bool,
     /// No pide confirmación
-    #[arg(long)]
+    #[arg(long, help_heading = "Opciones")]
     pub si: bool,
 }
 

@@ -23,7 +23,8 @@ use std::{
 
 /// Pausa máxima sin noticias antes de dar por perdida una descarga automática.
 const STALLED: Duration = Duration::from_secs(10);
-const BAR: &str = "{wide_msg} {bar:24} {bytes}/{total_bytes} {bytes_per_sec} {eta}";
+const BAR: &str =
+    "{wide_msg} {bar:24} {decimal_bytes}/{decimal_total_bytes} {decimal_bytes_per_sec} {eta}";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FileReport {
@@ -208,6 +209,8 @@ pub struct Watch {
     pending: Vec<FileId>,
     finished: HashSet<FileId>,
     entries: HashMap<FileId, FileEntry>,
+    /// Una cancelación ya vació la cola de la sesión: lo pendiente no llegará solo.
+    dropped: bool,
     summary: DownloadSummary,
     /// Primer error al escribir la salida; los observadores de eventos no pueden devolverlo.
     error: Option<Failure>,
@@ -223,6 +226,7 @@ impl Watch {
             pending: Vec::new(),
             finished: HashSet::new(),
             entries: HashMap::new(),
+            dropped: false,
             summary: DownloadSummary::default(),
             error: None,
         })
@@ -296,6 +300,17 @@ impl Watch {
         }
     }
 
+    /// Tras cancelar una secuencia: lo que quedó en cola se pedirá de forma explícita.
+    pub fn queue_was_dropped(&mut self) {
+        self.dropped = true;
+        if !self.pending.is_empty() {
+            note(&format!(
+                "Descargando lo pendiente ({}); Ctrl+C para dejarlo en la cámara.",
+                format::files(self.pending.len())
+            ));
+        }
+    }
+
     pub fn check(&mut self) -> Outcome<()> {
         self.error.take().map_or(Ok(()), Err)
     }
@@ -311,7 +326,7 @@ impl Watch {
         const COMPANIONS: Duration = Duration::from_secs(2);
         let mut quiet_since = Instant::now();
         while !client.interrupted() {
-            let limit = if self.pending.is_empty() {
+            let limit = if self.pending.is_empty() || self.dropped {
                 COMPANIONS
             } else {
                 STALLED
@@ -341,6 +356,12 @@ impl Watch {
         }
         self.bar.finish_and_clear();
         self.summary.cancelled = client.interrupted() && !self.pending.is_empty();
+        if self.summary.cancelled {
+            note(&format!(
+                "Sin descargar: {}. Siguen en la cámara; usa «canondox descargar --nuevas».",
+                format::files(self.pending.len())
+            ));
+        }
         Ok(self.summary)
     }
 
